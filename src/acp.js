@@ -3,6 +3,7 @@ import { spawn } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import pkg from "../package.json" with { type: "json" }
 
 // A separate app-data folder keeps agy's own CLI settings and history out of OpenCode's sessions.
 const APP_DATA_DIR = "opencode-agent"
@@ -50,7 +51,7 @@ export class Agy {
       this.request("initialize", {
         protocolVersion: 1,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-        clientInfo: { name: "opencode-agy-agent", version: "0.1.0" },
+        clientInfo: { name: "opencode-agy-agent", version: pkg.version },
       }),
       exited.then(() => {
         throw new Error("Install the Antigravity CLI (agy) and sign in with `agy` first")
