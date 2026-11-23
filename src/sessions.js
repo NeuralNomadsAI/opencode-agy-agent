@@ -352,12 +352,13 @@ export class Sessions {
 const key = (sessionID) => `session/${sessionID}`
 
 function usage(used, totals) {
-  const output = totals?.outputTokens ?? 0
+  // agy counts thought tokens apart from output tokens.
+  const text = totals?.outputTokens ?? 0
   const reasoning = totals?.thoughtTokens ?? 0
   return {
     // Context occupancy, not the sum of every model call in the turn.
-    inputTokens: { total: used, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
-    outputTokens: { total: output, text: Math.max(0, output - reasoning), reasoning },
+    inputTokens: { total: used, noCache: used, cacheRead: undefined, cacheWrite: undefined },
+    outputTokens: { total: text + reasoning, text, reasoning },
     raw: totals,
   }
 }
