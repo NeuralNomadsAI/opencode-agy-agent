@@ -1,0 +1,146 @@
+// One `agy acp` process for every OpenCode session, spoken to over ACP (JSON-RPC lines on stdio).
+import { spawn } from "node:child_process"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+
+// A separate app-data folder keeps agy's own CLI settings and history out of OpenCode's sessions.
+const APP_DATA_DIR = "opencode-agent"
+
+export function executable() {
+  if (process.env.AGY_PATH) return process.env.AGY_PATH
+  const installed =
+    process.platform === "win32"
+      ? path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local"), "agy", "bin", "agy.exe")
+      : path.join(os.homedir(), ".local", "bin", "agy")
+  return fs.existsSync(installed) ? installed : "agy"
+}
+
+export class AcpError extends Error {
+  constructor(error) {
+    super(error?.message ?? String(error))
+    this.code = error?.code
+    this.data = error?.data
+  }
+}
+
+export class Agy {
+  #child
+  #ready
+  #buffer = ""
+  #next = 0
+  #pending = new Map()
+  // ACP session ID -> { update(update), permission(params) => optionKind, exit() }
+  listeners = new Map()
+
+  start() {
+    if (this.#ready) return this.#ready
+    const child = spawn(executable(), ["acp", "--app-data-dir", APP_DATA_DIR], {
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    })
+    this.#child = child
+    child.stdout.setEncoding("utf8")
+    child.stdout.on("data", (chunk) => this.#read(chunk))
+    child.stderr.resume()
+    const exited = new Promise((resolve) => child.once("exit", resolve))
+    child.once("error", (error) => this.#exit(child, error))
+    child.once("exit", (code) => this.#exit(child, new Error(`agy exited with code ${code}`)))
+    this.#ready = Promise.race([
+      this.request("initialize", {
+        protocolVersion: 1,
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        clientInfo: { name: "opencode-agy-agent", version: "0.1.0" },
+      }),
+      exited.then(() => {
+        throw new Error("Install the Antigravity CLI (agy) and sign in with `agy` first")
+      }),
+    ])
+    this.#ready.catch(() => this.stop())
+    return this.#ready
+  }
+
+  get running() {
+    return this.#child !== undefined
+  }
+
+  request(method, params) {
+    const child = this.#child
+    if (!child) return Promise.reject(new Error("agy is not running"))
+    const id = ++this.#next
+    return new Promise((resolve, reject) => {
+      this.#pending.set(id, { resolve, reject })
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n")
+    })
+  }
+
+  notify(method, params) {
+    this.#child?.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n")
+  }
+
+  stop() {
+    const child = this.#child
+    if (child) this.#exit(child, new Error("agy was stopped"))
+    child?.kill()
+  }
+
+  #exit(child, error) {
+    if (this.#child !== child) return
+    this.#child = undefined
+    this.#ready = undefined
+    this.#buffer = ""
+    for (const pending of this.#pending.values()) pending.reject(error)
+    this.#pending.clear()
+    for (const listener of this.listeners.values()) listener.exit(error)
+    this.listeners.clear()
+  }
+
+  #read(chunk) {
+    this.#buffer += chunk
+    let end
+    while ((end = this.#buffer.indexOf("\n")) >= 0) {
+      const line = this.#buffer.slice(0, end).trim()
+      this.#buffer = this.#buffer.slice(end + 1)
+      if (!line) continue
+      let message
+      try {
+        message = JSON.parse(line)
+      } catch {
+        continue
+      }
+      this.#handle(message)
+    }
+  }
+
+  #handle(message) {
+    if (message.method === undefined) {
+      const pending = this.#pending.get(message.id)
+      if (!pending) return
+      this.#pending.delete(message.id)
+      if (message.error) pending.reject(new AcpError(message.error))
+      else pending.resolve(message.result)
+      return
+    }
+    const listener = this.listeners.get(message.params?.sessionId)
+    if (message.method === "session/update") {
+      listener?.update(message.params.update)
+      return
+    }
+    if (message.id === undefined) return
+    if (message.method === "session/request_permission") {
+      const kind = listener?.permission(message.params) ?? "reject_once"
+      const options = message.params.options ?? []
+      const option = options.find((item) => item.kind === kind) ??
+        options.find((item) => item.kind?.startsWith(kind.split("_")[0])) ?? options[0]
+      this.#respond(message.id, { outcome: { outcome: "selected", optionId: option?.optionId } })
+      return
+    }
+    this.#child?.stdin.write(
+      JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method not supported" } }) + "\n",
+    )
+  }
+
+  #respond(id, result) {
+    this.#child?.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n")
+  }
+}

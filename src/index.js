@@ -1,0 +1,108 @@
+// Antigravity Agent: an OpenCode provider that runs your signed-in `agy` CLI over ACP, the way Claude Agent runs
+// `claude`. agy keeps its own system prompt and conversation; OpenCode adds its instructions and tools.
+import { Model, Plugin } from "@opencode/plugin"
+import { DIRECTORY_HEADER, KIND_HEADER, PROVIDER_ID, RUNTIME, SESSION_HEADER } from "./model.js"
+import { Sessions } from "./sessions.js"
+
+const PACKAGE = "aisdk:" + new URL("./model.js", import.meta.url).href
+const CATALOG_KEY = "models"
+// agy 1.5.15's list for a Google AI Ultra account, used until agy reports its own.
+const DEFAULT_CATALOG = [
+  ["gemini-4-neon", "Gemini 4 Neon"],
+  ["gemini-4-carbon", "Gemini 4 Carbon"],
+  ["gemini-4-argon", "Gemini 4 Argon"],
+  ["gemini-4-hydrogen", "Gemini 4 Hydrogen"],
+  ["gemini-pro-orchestrator-neon", "Gemini Pro Orchestrator Neon"],
+  ["gemini-pro-orchestrator", "Gemini Pro Orchestrator"],
+  ["gemini-pro-orchestrator-argon", "Gemini Pro Orchestrator Argon"],
+  ["gemini-3.8-flash", "Gemini 3.8 Flash"],
+  ["claude-opus-5-5", "Claude Opus 5.5"],
+  ["claude-sonnet-5-5", "Claude Sonnet 5.5"],
+  ["gpt-oss-120b-medium", "GPT-OSS 120B"],
+].map(([id, name]) => ({ id, name }))
+const THOUGHT_LEVELS = ["low", "medium", "high", "xhigh"]
+const CONTEXT = 1_048_576
+
+let owners = 0
+
+export default Plugin.define({
+  id: "opencode-agy-agent",
+  async setup(ctx) {
+    const sessions = (globalThis[RUNTIME] ??= new Sessions(ctx.storage))
+    owners++
+    const saved = await ctx.storage.get(CATALOG_KEY)
+    let catalog = Array.isArray(saved) && saved.length > 0 ? saved : DEFAULT_CATALOG
+
+    // Every new agy session lists the account's models, which keeps the picker current without a separate check.
+    sessions.onModels = async (options) => {
+      const listed = options?.find((option) => option.id === "model")?.options
+      if (!listed?.length) return
+      const next = listed.map((option) => ({ id: option.value, name: option.name ?? option.value }))
+      if (JSON.stringify(next) === JSON.stringify(catalog)) return
+      catalog = next
+      await ctx.storage.set(CATALOG_KEY, catalog)
+      await ctx.provider.reload()
+    }
+
+    await ctx.provider.transform((editor) => {
+      editor.add({
+        info: { id: PROVIDER_ID, name: "Antigravity Agent", activation: "auto", package: PACKAGE },
+        models: catalog.map(toModel),
+      })
+    })
+
+    const scope = { providerID: PROVIDER_ID }
+    await ctx.session.hook(
+      "model.request",
+      async (event) => {
+        event.headers[KIND_HEADER] = event.kind
+        event.headers[SESSION_HEADER] = event.sessionID
+        const session = await ctx.session.get({ sessionID: event.sessionID }).catch(() => undefined)
+        const info = session?.data ?? session
+        event.headers[DIRECTORY_HEADER] = info?.location?.directory ?? info?.directory ?? ctx.location.directory
+      },
+      scope,
+    )
+    // agy retries its own API failures; replaying the whole turn would repeat its tool calls.
+    await ctx.session.hook(
+      "retry",
+      (event) => {
+        event.decision = { retry: false }
+      },
+      scope,
+    )
+
+    const events = ctx.event.subscribe({
+      types: ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted", "session.deleted"],
+    })
+    ;(async () => {
+      for await (const event of events) {
+        const sessionID = event.data?.sessionID
+        if (!sessionID) continue
+        if (event.type === "session.deleted") await sessions.remove(sessionID)
+        else await sessions.idle(sessionID)
+      }
+    })().catch(() => {})
+
+    return async () => {
+      await events[Symbol.asyncIterator]?.().return?.()
+      if (--owners > 0) return
+      sessions.close()
+      delete globalThis[RUNTIME]
+    }
+  },
+})
+
+function toModel(entry) {
+  const defaults = Model.Info.default(PROVIDER_ID, Model.ID.make(entry.id))
+  return {
+    ...defaults,
+    name: entry.name,
+    // agy reports a 1M-token context; output limits are its own. 0 means unknown in OpenCode.
+    limit: { context: CONTEXT, output: 0 },
+    capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
+    variants: THOUGHT_LEVELS.map((level) => ({ id: Model.VariantID.make(level), settings: { thoughtLevel: level } })),
+    // The Google AI subscription covers usage.
+    cost: [],
+  }
+}

@@ -1,0 +1,420 @@
+// OpenCode sessions mapped to agy sessions in one shared `agy acp` process, subagents included.
+// OpenCode's tools reach agy through an MCP server. When agy calls one, the OpenCode step ends with that tool call
+// while agy's turn waits; the next step hands OpenCode's result back and keeps reading the same turn.
+import { createHash, randomUUID } from "node:crypto"
+import http from "node:http"
+import os from "node:os"
+import { fileURLToPath } from "node:url"
+import { Agy } from "./acp.js"
+import * as History from "./history.js"
+
+export const IDLE_MS = 5 * 60_000
+// Tool calls that arrive this close together end the same OpenCode step.
+const QUIET_MS = 150
+const PREFIX = "mcp_opencode_"
+const BRIDGE = fileURLToPath(new URL("./bridge.js", import.meta.url))
+const CANCELLED = { content: [{ type: "text", text: "Cancelled by user." }], isError: true }
+
+const RUNTIME =
+  "<runtime_info>You are running in OpenCode through the Antigravity CLI. Mention this only when asked.</runtime_info>"
+// agy's built-in tools cannot be switched off over ACP, so they are ruled out here, like Claude Agent removes them.
+const TOOLS_RULE =
+  "Your built-in tools (read_file, write_file, edit_file, run_command, search_web, invoke_subagent and the others) are unavailable here: never call them. Use only the tools whose names start with mcp_opencode_. They are OpenCode's tools and run with the user's permissions."
+const SIDE_RULE = "Do not use any tool. Answer with text only."
+
+export function toolName(name) {
+  const limit = 64 - PREFIX.length
+  if (name.length <= limit && /^[a-zA-Z0-9_-]+$/.test(name)) return name
+  const digest = createHash("sha256").update(name).digest("hex").slice(0, 10)
+  return name.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, limit - 11) + "_" + digest
+}
+
+const isOpenCodeTool = (update) => [update.name, update.title].some((value) => value?.includes(PREFIX))
+
+class Turn {
+  events = []
+  #wake
+
+  push(event) {
+    this.events.push(event)
+    this.#wake?.()
+  }
+
+  // The next event, undefined after `timeout` ms of silence, or { kind: "abort" }.
+  next(timeout, signal) {
+    if (this.events.length > 0) return Promise.resolve(this.events.shift())
+    if (signal?.aborted) return Promise.resolve({ kind: "abort" })
+    return new Promise((resolve) => {
+      const done = (event) => {
+        clearTimeout(timer)
+        signal?.removeEventListener("abort", abort)
+        this.#wake = undefined
+        resolve(event)
+      }
+      const abort = () => done({ kind: "abort" })
+      const timer = timeout === undefined ? undefined : setTimeout(() => done(undefined), timeout)
+      this.#wake = () => done(this.events.shift())
+      signal?.addEventListener("abort", abort, { once: true })
+    })
+  }
+}
+
+export class Sessions {
+  agy = new Agy()
+  #entries = new Map()
+  #idle
+  #token = randomUUID()
+  #server
+  #port
+
+  constructor(storage) {
+    this.storage = storage
+    this.#server = http.createServer((request, response) => this.#http(request, response))
+    this.listening = new Promise((resolve) =>
+      this.#server.listen(0, "127.0.0.1", () => {
+        this.#port = this.#server.address().port
+        resolve()
+      }),
+    )
+  }
+
+  close() {
+    clearTimeout(this.#idle)
+    this.agy.stop()
+    this.#server.close()
+  }
+
+  // One model step for an OpenCode session. `request.emit` receives AI SDK stream parts and ends with a finish part.
+  async run(request) {
+    clearTimeout(this.#idle)
+    const entry = request.sessionID ? await this.#entry(request) : this.#sideEntry(request)
+    entry.tools = request.tools
+    const messages = History.conversation(request.prompt)
+    try {
+      if (entry.turn && !this.#continue(entry, messages)) await this.#cancel(entry)
+      if (!entry.turn) await this.#begin(entry, request, messages)
+      await this.#step(entry, request, messages)
+    } finally {
+      if (entry.side) await this.#forget(entry)
+      this.#armIdle()
+    }
+  }
+
+  // OpenCode stopped running the session, so a turn waiting for tool results will not get them.
+  async idle(sessionID) {
+    const entry = this.#entries.get(sessionID)
+    if (entry?.turn) await this.#cancel(entry)
+    this.#armIdle()
+  }
+
+  async remove(sessionID) {
+    const entry = this.#entries.get(sessionID)
+    this.#entries.delete(sessionID)
+    if (entry) await this.#forget(entry)
+    await this.storage?.remove(key(sessionID))
+  }
+
+  async #entry(request) {
+    let entry = this.#entries.get(request.sessionID)
+    if (!entry) {
+      entry = { id: request.sessionID, calls: new Map(), state: await this.#load(request.sessionID) }
+      this.#entries.set(request.sessionID, entry)
+    }
+    entry.directory = request.directory ?? entry.directory ?? os.homedir()
+    return entry
+  }
+
+  #sideEntry(request) {
+    return { id: `side-${randomUUID()}`, side: true, calls: new Map(), directory: request.directory ?? os.homedir() }
+  }
+
+  async #load(sessionID) {
+    const saved = await this.storage?.get(key(sessionID))
+    return saved && typeof saved.agyID === "string" ? saved : undefined
+  }
+
+  // Hands OpenCode's tool results to the waiting MCP calls. False when they are missing, so the turn is stale.
+  #continue(entry, messages) {
+    if (entry.calls.size === 0) return false
+    const results = History.toolResults(messages, entry.mark ?? 0)
+    if ([...entry.calls.keys()].some((id) => !results.has(id))) return false
+    for (const [id, resolve] of entry.calls) resolve(results.get(id))
+    entry.calls.clear()
+    return true
+  }
+
+  async #cancel(entry) {
+    const turn = entry.turn
+    entry.turn = undefined
+    for (const resolve of entry.calls.values()) resolve(CANCELLED)
+    entry.calls.clear()
+    if (!turn || !entry.live) return
+    this.agy.notify("session/cancel", { sessionId: entry.state.agyID })
+    await Promise.race([turn.finished, new Promise((resolve) => setTimeout(resolve, 10_000))])
+  }
+
+  async #forget(entry) {
+    await this.#cancel(entry)
+    const agyID = entry.state?.agyID
+    if (agyID && entry.live) {
+      this.agy.listeners.delete(agyID)
+      await this.agy.request("session/close", { sessionId: agyID }).catch(() => {})
+    }
+    entry.live = false
+    entry.state = undefined
+    entry.config = undefined
+  }
+
+  async #begin(entry, request, messages) {
+    let start = History.unseen(messages, entry.state)
+    // agy's conversation no longer matches OpenCode's: start a new one with the whole history as a checkpoint.
+    if (start === undefined && entry.state) await this.#forget(entry)
+    if (await this.#open(entry, request)) start = 0
+    let blocks = entry.side ? History.transcript(messages) : History.content(messages.slice(start ?? 0))
+    if (blocks.length === 0) blocks = [{ type: "text", text: "Continue." }]
+    if (!entry.side) {
+      entry.state = { agyID: entry.state.agyID, seen: messages.length, hash: History.hash(messages) }
+      await this.storage?.set(key(entry.id), entry.state)
+    }
+    const turn = new Turn()
+    entry.turn = turn
+    turn.finished = this.agy
+      .request("session/prompt", { sessionId: entry.state.agyID, prompt: blocks })
+      .then(
+        (result) => turn.push({ kind: "end", result }),
+        (error) => turn.push({ kind: "fail", error }),
+      )
+  }
+
+  // Starts agy, then resumes or creates this session's agy conversation and applies the model settings.
+  // True when agy starts a new conversation, which needs the whole history.
+  async #open(entry, request) {
+    await Promise.all([this.agy.start(), this.listening])
+    let created = false
+    if (!entry.live) {
+      const params = {
+        cwd: entry.directory,
+        mcpServers: entry.side ? [] : [this.#mcpServer(entry)],
+        _meta: { antigravity: { systemPrompt: { append: this.#system(entry, request) } } },
+      }
+      const resumed =
+        entry.state &&
+        (await this.agy.request("session/resume", { ...params, sessionId: entry.state.agyID }).then(
+          () => true,
+          () => false,
+        ))
+      if (!resumed) {
+        const session = await this.agy.request("session/new", params)
+        entry.state = { agyID: session.sessionId, seen: 0, hash: "" }
+        created = true
+        Promise.resolve(this.onModels?.(session.configOptions)).catch(() => {})
+      }
+      entry.live = true
+      entry.config = {}
+      this.#listen(entry)
+    }
+    await this.#configure(entry, "model", request.model)
+    // Models without thought levels refuse this option; agy then keeps its default.
+    await this.#configure(entry, "thought_level", request.thought ?? "high").catch(() => {})
+    return created
+  }
+
+  async #configure(entry, configId, value) {
+    if (entry.config[configId] === value) return
+    await this.agy.request("session/set_config_option", { sessionId: entry.state.agyID, configId, value })
+    entry.config[configId] = value
+  }
+
+  #system(entry, request) {
+    const own = History.system(request.prompt)
+    return [RUNTIME, entry.side ? SIDE_RULE : TOOLS_RULE, own].filter(Boolean).join("\n\n")
+  }
+
+  #listen(entry) {
+    this.agy.listeners.set(entry.state.agyID, {
+      update: (update) => entry.turn?.push({ kind: "update", update }),
+      // OpenCode asks its own permissions when it runs its tools.
+      permission: (params) => (isOpenCodeTool(params.toolCall ?? {}) ? "allow_once" : "reject_once"),
+      exit: (error) => {
+        entry.live = false
+        entry.turn?.push({ kind: "fail", error })
+        for (const resolve of entry.calls.values()) resolve(CANCELLED)
+        entry.calls.clear()
+      },
+    })
+  }
+
+  #mcpServer(entry) {
+    const env = [{ name: "AGY_BRIDGE_URL", value: `http://127.0.0.1:${this.#port}/${this.#token}/${encodeURIComponent(entry.id)}` }]
+    // A compiled Bun binary such as opencode.exe runs scripts as `bun` with this variable.
+    if (process.versions.bun) env.push({ name: "BUN_BE_BUN", value: "1" })
+    return { name: "opencode", command: process.execPath, args: [BRIDGE], env }
+  }
+
+  async #step(entry, request, messages) {
+    const turn = entry.turn
+    const stream = output(request.emit)
+    let called = false
+    while (true) {
+      const event = await turn.next(called ? QUIET_MS : undefined, request.signal)
+      if (event === undefined) {
+        // agy waits for these results; OpenCode runs the tools and calls the model again.
+        entry.mark = messages.length
+        stream.finish({ unified: "tool-calls", raw: "tool_use" }, usage(entry.used))
+        return
+      }
+      if (event.kind === "abort") return this.#cancel(entry)
+      if (event.kind === "fail") {
+        entry.turn = undefined
+        throw event.error
+      }
+      if (event.kind === "end") {
+        entry.turn = undefined
+        const reason = event.result?.stopReason
+        stream.finish(
+          { unified: reason === "max_tokens" ? "length" : reason === "refusal" ? "content-filter" : "stop", raw: reason },
+          usage(entry.used, event.result?.usage),
+        )
+        return
+      }
+      if (event.kind === "call") {
+        called = true
+        entry.calls.set(event.id, event.resolve)
+        stream.call(event)
+        continue
+      }
+      const update = event.update
+      if (update.sessionUpdate === "usage_update") entry.used = update.used
+      else if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text")
+        stream.text(update.content.text)
+      else if (update.sessionUpdate === "agent_thought_chunk" && update.content?.type === "text")
+        stream.reasoning(update.content.text)
+      else if (update.sessionUpdate.startsWith("tool_call") && !isOpenCodeTool(update)) stream.native(update)
+    }
+  }
+
+  async #http(request, response) {
+    const [, token, sessionID] = (request.url ?? "").split("/")
+    const entry = this.#entries.get(decodeURIComponent(sessionID ?? ""))
+    if (token !== this.#token || request.method !== "POST") return response.writeHead(404).end()
+    let body = ""
+    for await (const chunk of request) body += chunk
+    let message
+    try {
+      message = JSON.parse(body)
+    } catch {
+      return response.writeHead(400).end()
+    }
+    if (message.id === undefined) return response.writeHead(204).end()
+    const result = await this.#mcp(entry, message)
+    response.writeHead(200, { "content-type": "application/json" })
+    response.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }))
+  }
+
+  #mcp(entry, message) {
+    const tools = entry?.tools ?? []
+    switch (message.method) {
+      case "initialize":
+        return {
+          protocolVersion: message.params?.protocolVersion ?? "2025-06-18",
+          capabilities: { tools: {} },
+          serverInfo: { name: "opencode", version: "1.0.0" },
+        }
+      case "tools/list":
+        return {
+          tools: tools.map((tool) => ({
+            name: toolName(tool.name),
+            description: tool.description ?? "",
+            inputSchema: tool.inputSchema,
+          })),
+        }
+      case "tools/call": {
+        const tool = tools.find((item) => toolName(item.name) === message.params?.name)
+        if (!tool) return { content: [{ type: "text", text: "This tool is no longer available." }], isError: true }
+        if (!entry.turn) return CANCELLED
+        return new Promise((resolve) =>
+          entry.turn.push({ kind: "call", id: `agy-${randomUUID()}`, name: tool.name, input: message.params.arguments ?? {}, resolve }),
+        )
+      }
+      default:
+        return {}
+    }
+  }
+
+  #armIdle() {
+    clearTimeout(this.#idle)
+    if ([...this.#entries.values()].some((entry) => entry.turn)) return
+    this.#idle = setTimeout(() => this.agy.stop(), IDLE_MS)
+    this.#idle.unref?.()
+  }
+}
+
+const key = (sessionID) => `session/${sessionID}`
+
+function usage(used, totals) {
+  const output = totals?.outputTokens ?? 0
+  const reasoning = totals?.thoughtTokens ?? 0
+  return {
+    // Context occupancy, not the sum of every model call in the turn.
+    inputTokens: { total: used, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
+    outputTokens: { total: output, text: Math.max(0, output - reasoning), reasoning },
+    raw: totals,
+  }
+}
+
+// AI SDK stream parts for one step.
+function output(emit) {
+  let open
+  let count = 0
+  const native = new Set()
+  const close = () => {
+    if (!open) return
+    emit({ type: `${open.type}-end`, id: open.id })
+    open = undefined
+  }
+  const delta = (type, text) => {
+    if (open?.type !== type) {
+      close()
+      open = { type, id: `${type}-${++count}` }
+      emit({ type: `${type}-start`, id: open.id })
+    }
+    emit({ type: `${type}-delta`, id: open.id, delta: text })
+  }
+  return {
+    text: (text) => delta("text", text),
+    reasoning: (text) => delta("reasoning", text),
+    call(event) {
+      close()
+      emit({ type: "tool-call", toolCallId: event.id, toolName: event.name, input: JSON.stringify(event.input) })
+    },
+    // agy ran one of its own tools despite the rule; show it as a tool the provider executed.
+    native(update) {
+      const name = update.name ?? update.kind ?? "agy_tool"
+      if (!native.has(update.toolCallId)) {
+        native.add(update.toolCallId)
+        close()
+        emit({
+          type: "tool-call",
+          toolCallId: update.toolCallId,
+          toolName: name,
+          input: JSON.stringify(update.rawInput ?? update.args ?? {}),
+          providerExecuted: true,
+        })
+      }
+      if (update.status !== "completed" && update.status !== "failed") return
+      const text = (update.content ?? []).map((item) => item.content?.text).filter(Boolean).join("\n")
+      emit({
+        type: "tool-result",
+        toolCallId: update.toolCallId,
+        toolName: name,
+        result: update.rawOutput ?? text ?? update.status,
+        isError: update.status === "failed",
+        providerExecuted: true,
+      })
+    },
+    finish(finishReason, usage) {
+      close()
+      emit({ type: "finish", finishReason, usage })
+    },
+  }
+}
