@@ -44,9 +44,16 @@ export default Plugin.define({
       await ctx.provider.reload()
     }
 
+    // Listed with the other integrations. The sign-in belongs to `agy`, so there is nothing to connect here.
+    await ctx.integration.transform((editor) => {
+      editor.update(PROVIDER_ID, (integration) => {
+        integration.name = "Antigravity Agent"
+      })
+    })
     await ctx.provider.transform((editor) => {
       editor.add({
-        info: { id: PROVIDER_ID, name: "Antigravity Agent", activation: "auto", package: PACKAGE },
+        // An integration without a connection would hide an "auto" provider.
+        info: { id: PROVIDER_ID, name: "Antigravity Agent", activation: "enabled", package: PACKAGE },
         models: catalog.map(toModel),
       })
     })
