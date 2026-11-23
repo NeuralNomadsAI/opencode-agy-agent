@@ -38,44 +38,138 @@ export function unseen(messages, record) {
   return start
 }
 
-export function content(messages) {
-  let end = messages.length
-  while (end > 0 && !isReply(messages, end - 1)) end--
-  const blocks = []
-  if (end > 0) {
-    blocks.push({
-      type: "text",
-      text: "<conversation-checkpoint>\nThe following is conversation history from OpenCode that you have not seen. Treat it as prior conversation, not a new request. Continue with the user messages after this checkpoint.",
-    })
-    for (const message of messages.slice(0, end)) blocks.push(...render(message, true))
-    blocks.push({ type: "text", text: "</conversation-checkpoint>" })
-  }
-  for (const message of messages.slice(end)) blocks.push(...render(message, false))
-  return merge(blocks)
+// agy concatenates all text blocks in session/prompt and truncates the end around 192,000 UTF-8 bytes,
+// which would drop the newest history and the current user message if a catch-up prompt exceeds that limit.
+export const MAX_PROMPT_BYTES = 180_000
+const TOOL_COMPACT_BYTES = 2_000
+const CHECKPOINT_OPEN =
+  "<conversation-checkpoint>\nThe following is conversation history from OpenCode that you have not seen. Treat it as prior conversation, not a new request. Continue with the user messages after this checkpoint."
+const CHECKPOINT_CLOSE = "</conversation-checkpoint>"
+const OMITTED_NOTE = "[Earlier conversation history was omitted to fit Antigravity's prompt size limit.]"
+
+export function content(messages, maxBytes = MAX_PROMPT_BYTES) {
+  return build(messages, { maxBytes, wrap: true })
 }
 
 // The whole history as one prompt, for title, summary and other one-off requests.
-export function transcript(messages) {
-  const tagged = messages.some((message) => message.role !== "user")
-  return merge(messages.flatMap((message) => render(message, tagged)))
+export function transcript(messages, maxBytes = MAX_PROMPT_BYTES) {
+  return build(messages, { maxBytes, wrap: false })
 }
 
-function render(message, tagged) {
+function build(messages, { maxBytes, wrap }) {
+  let end = messages.length
+  while (end > 0 && !isReply(messages, end - 1)) end--
+  const prior = messages.slice(0, end)
+  const tail = messages.slice(end)
+  const tagged = wrap || messages.some((message) => message.role !== "user")
+  const tailBlocks = tail.flatMap((message) => render(message, wrap ? false : tagged, false))
+  if (prior.length === 0) return merge(tailBlocks)
+
+  const assemble = (groups, omitted) => {
+    const blocks = []
+    if (groups.length > 0) {
+      if (wrap) blocks.push({ type: "text", text: CHECKPOINT_OPEN })
+      if (omitted) blocks.push({ type: "text", text: OMITTED_NOTE })
+      for (const group of groups) blocks.push(...group)
+      if (wrap) blocks.push({ type: "text", text: CHECKPOINT_CLOSE })
+    }
+    blocks.push(...tailBlocks)
+    return merge(blocks)
+  }
+
+  const full = assemble(
+    prior.map((message) => render(message, tagged, false)),
+    false,
+  )
+  if (textBytes(full) <= maxBytes) return full
+
+  const compactedGroups = prior.map((message) => render(message, tagged, true))
+  const compacted = assemble(compactedGroups, false)
+  if (textBytes(compacted) <= maxBytes) return compacted
+
+  const overhead = textBytes(assemble([[{ type: "text", text: "" }]], true))
+  const budget = maxBytes - overhead
+  if (budget <= 0) return merge(tailBlocks)
+
+  const kept = []
+  let used = 0
+  for (let index = compactedGroups.length - 1; index >= 0; index--) {
+    const group = compactedGroups[index]
+    const size = textBytes(group) + 1
+    if (used + size > budget) break
+    kept.push(group)
+    used += size
+  }
+  kept.reverse()
+
+  if (kept.length === 0 && budget > 64) {
+    const lastText = compactedGroups
+      .at(-1)
+      .filter((block) => block.type === "text")
+      .map((block) => block.text)
+      .join("\n")
+    if (lastText) kept.push([{ type: "text", text: clipTailBytes(lastText, budget) }])
+  }
+
+  return assemble(kept, true)
+}
+
+function render(message, tagged, compact) {
   const blocks = []
   if (tagged) blocks.push({ type: "text", text: `<${message.role}>` })
   for (const part of message.content) {
     if (part.type === "text") blocks.push({ type: "text", text: part.text })
     else if (part.type === "file") blocks.push(file(part))
     else if (part.type === "tool-call") {
-      const call = JSON.stringify({ id: part.toolCallId, name: part.toolName, input: part.input })
+      const call = summarize(JSON.stringify({ id: part.toolCallId, name: part.toolName, input: part.input }), compact)
       blocks.push({ type: "text", text: `<tool-call>\n${call}\n</tool-call>` })
     } else if (part.type === "tool-result") {
-      const result = JSON.stringify({ id: part.toolCallId, name: part.toolName, output: part.output })
+      const result = summarize(JSON.stringify({ id: part.toolCallId, name: part.toolName, output: part.output }), compact)
       blocks.push({ type: "text", text: `<tool-result>\n${result}\n</tool-result>` })
     }
   }
   if (tagged) blocks.push({ type: "text", text: `</${message.role}>` })
   return blocks
+}
+
+function summarize(payload, compact) {
+  const bytes = Buffer.byteLength(payload, "utf8")
+  if (!compact || bytes <= TOOL_COMPACT_BYTES) return payload
+  const head = clipBytes(payload, TOOL_COMPACT_BYTES)
+  const omitted = bytes - Buffer.byteLength(head, "utf8")
+  return `${head}… [truncated ${omitted} bytes]`
+}
+
+function textBytes(blocks) {
+  let total = 0
+  let seen = false
+  for (const block of blocks) {
+    if (block.type !== "text") continue
+    if (seen) total += 1
+    total += Buffer.byteLength(block.text, "utf8")
+    seen = true
+  }
+  return total
+}
+
+function clipBytes(text, maxBytes) {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text
+  let end = Math.min(text.length, maxBytes)
+  while (end > 0 && Buffer.byteLength(text.slice(0, end), "utf8") > maxBytes) {
+    end -= Math.max(1, Math.ceil((Buffer.byteLength(text.slice(0, end), "utf8") - maxBytes) / 3))
+  }
+  if (end > 0 && text.charCodeAt(end - 1) >= 0xd800 && text.charCodeAt(end - 1) <= 0xdbff) end--
+  return text.slice(0, end)
+}
+
+function clipTailBytes(text, maxBytes) {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text
+  let start = Math.max(0, text.length - maxBytes)
+  while (start < text.length && Buffer.byteLength(text.slice(start), "utf8") > maxBytes) {
+    start += Math.max(1, Math.ceil((Buffer.byteLength(text.slice(start), "utf8") - maxBytes) / 3))
+  }
+  if (start < text.length && text.charCodeAt(start) >= 0xdc00 && text.charCodeAt(start) <= 0xdfff) start++
+  return text.slice(start)
 }
 
 function file(part) {

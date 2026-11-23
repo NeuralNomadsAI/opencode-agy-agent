@@ -1,6 +1,6 @@
 {
   "name": "opencode-agy-agent",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Antigravity Agent provider for OpenCode: runs your signed-in agy CLI over ACP, like Claude Agent runs claude.",
   "type": "module",
   "exports": {
