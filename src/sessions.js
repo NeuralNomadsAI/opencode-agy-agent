@@ -18,18 +18,28 @@ const CANCELLED = { content: [{ type: "text", text: "Cancelled by user." }], isE
 const RUNTIME =
   "<runtime_info>You are running in OpenCode through the Antigravity CLI. Mention this only when asked.</runtime_info>"
 // agy's built-in tools cannot be switched off over ACP, so they are ruled out here, like Claude Agent removes them.
-const TOOLS_RULE =
-  "Your built-in tools (read_file, write_file, edit_file, run_command, search_web, invoke_subagent and the others) are unavailable here: never call them. Use only the tools whose names start with mcp_opencode_. They are OpenCode's tools and run with the user's permissions."
+const toolsRule = (prefix) =>
+  `Your built-in tools (read_file, write_file, edit_file, run_command, search_web, invoke_subagent and the others) are unavailable here: never call them. Use only the tools whose names start with ${prefix}. They are OpenCode's tools and run with the user's permissions.`
 const SIDE_RULE = "Do not use any tool. Answer with text only."
 
-export function toolName(name) {
-  const limit = 64 - PREFIX.length
+// Per-session MCP server name: agy shares MCP names across sessions in one process and keeps old names on
+// session/resume, so a fixed "opencode" name causes resumed sessions to see another session's bridge.
+export function serverName(sessionID) {
+  return `opencode_${createHash("sha256").update(sessionID).digest("hex").slice(0, 8)}`
+}
+
+export function toolPrefix(sessionID) {
+  return `mcp_${serverName(sessionID)}_`
+}
+
+export function toolName(name, prefix = PREFIX) {
+  const limit = 64 - prefix.length
   if (name.length <= limit && /^[a-zA-Z0-9_-]+$/.test(name)) return name
   const digest = createHash("sha256").update(name).digest("hex").slice(0, 10)
   return name.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, limit - 11) + "_" + digest
 }
 
-const isOpenCodeTool = (update) => [update.name, update.title].some((value) => value?.includes(PREFIX))
+const isOwnTool = (update, prefix) => Boolean(prefix) && [update.name, update.title].some((value) => value?.includes(prefix))
 
 class Turn {
   events = []
@@ -117,7 +127,13 @@ export class Sessions {
   async #entry(request) {
     let entry = this.#entries.get(request.sessionID)
     if (!entry) {
-      entry = { id: request.sessionID, calls: new Map(), state: await this.#load(request.sessionID) }
+      entry = {
+        id: request.sessionID,
+        server: serverName(request.sessionID),
+        prefix: toolPrefix(request.sessionID),
+        calls: new Map(),
+        state: await this.#load(request.sessionID),
+      }
       this.#entries.set(request.sessionID, entry)
     }
     entry.directory = request.directory ?? entry.directory ?? os.homedir()
@@ -227,14 +243,14 @@ export class Sessions {
 
   #system(entry, request) {
     const own = History.system(request.prompt)
-    return [RUNTIME, entry.side ? SIDE_RULE : TOOLS_RULE, own].filter(Boolean).join("\n\n")
+    return [RUNTIME, entry.side ? SIDE_RULE : toolsRule(entry.prefix), own].filter(Boolean).join("\n\n")
   }
 
   #listen(entry) {
     this.agy.listeners.set(entry.state.agyID, {
       update: (update) => entry.turn?.push({ kind: "update", update }),
       // OpenCode asks its own permissions when it runs its tools.
-      permission: (params) => (isOpenCodeTool(params.toolCall ?? {}) ? "allow_once" : "reject_once"),
+      permission: (params) => (isOwnTool(params.toolCall ?? {}, entry.prefix) ? "allow_once" : "reject_once"),
       exit: (error) => {
         entry.live = false
         entry.turn?.push({ kind: "fail", error })
@@ -248,7 +264,7 @@ export class Sessions {
     const env = [{ name: "AGY_BRIDGE_URL", value: `http://127.0.0.1:${this.#port}/${this.#token}/${encodeURIComponent(entry.id)}` }]
     // A compiled Bun binary such as opencode.exe runs scripts as `bun` with this variable.
     if (process.versions.bun) env.push({ name: "BUN_BE_BUN", value: "1" })
-    return { name: "opencode", command: process.execPath, args: [BRIDGE], env }
+    return { name: entry.server, command: process.execPath, args: [BRIDGE], env }
   }
 
   async #step(entry, request, messages) {
@@ -289,7 +305,7 @@ export class Sessions {
         stream.text(update.content.text)
       else if (update.sessionUpdate === "agent_thought_chunk" && update.content?.type === "text")
         stream.reasoning(update.content.text)
-      else if (update.sessionUpdate.startsWith("tool_call") && !isOpenCodeTool(update)) stream.native(update)
+      else if (update.sessionUpdate.startsWith("tool_call") && !isOwnTool(update, entry.prefix)) stream.native(update)
     }
   }
 
@@ -318,20 +334,20 @@ export class Sessions {
         return {
           protocolVersion: message.params?.protocolVersion ?? "2025-06-18",
           capabilities: { tools: {} },
-          serverInfo: { name: "opencode", version: "1.0.0" },
+          serverInfo: { name: entry?.server ?? "opencode", version: "1.0.0" },
         }
       case "tools/list":
         return {
           tools: tools.map((tool) => ({
-            name: toolName(tool.name),
+            name: toolName(tool.name, entry?.prefix),
             description: tool.description ?? "",
             inputSchema: tool.inputSchema,
           })),
         }
       case "tools/call": {
-        const tool = tools.find((item) => toolName(item.name) === message.params?.name)
+        const tool = tools.find((item) => toolName(item.name, entry?.prefix) === message.params?.name)
         if (!tool) return { content: [{ type: "text", text: "This tool is no longer available." }], isError: true }
-        if (!entry.turn) return CANCELLED
+        if (!entry?.turn) return CANCELLED
         return new Promise((resolve) =>
           entry.turn.push({ kind: "call", id: `agy-${randomUUID()}`, name: tool.name, input: message.params.arguments ?? {}, resolve }),
         )
