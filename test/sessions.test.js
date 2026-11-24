@@ -7,7 +7,7 @@ test("serverName and toolPrefix are deterministic and unique per session", () =>
   const b = serverName("ses_beta")
   assert.equal(a, serverName("ses_alpha"))
   assert.notEqual(a, b)
-  assert.match(a, /^opencode_[0-9a-f]{8}$/)
+  assert.match(a, /^oc_[0-9a-f]{8}$/)
   assert.equal(toolPrefix("ses_alpha"), `mcp_${a}_`)
 })
 

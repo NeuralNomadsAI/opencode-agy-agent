@@ -51,7 +51,7 @@ export class Agy {
       this.request("initialize", {
         protocolVersion: 1,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-        clientInfo: { name: "opencode-agy-agent", version: pkg.version },
+        clientInfo: { name: "oc-agy-agent", version: pkg.version },
       }),
       exited.then(() => {
         throw new Error("Install the Antigravity CLI (agy) and sign in with `agy` first")

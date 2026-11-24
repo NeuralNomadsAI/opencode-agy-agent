@@ -43,7 +43,7 @@ export function unseen(messages, record) {
 export const MAX_PROMPT_BYTES = 180_000
 const TOOL_COMPACT_BYTES = 2_000
 const CHECKPOINT_OPEN =
-  "<conversation-checkpoint>\nThe following is conversation history from OpenCode that you have not seen. Treat it as prior conversation, not a new request. Continue with the user messages after this checkpoint."
+  "<conversation-checkpoint>\nThe following is conversation history from oc that you have not seen. Treat it as prior conversation, not a new request. Continue with the user messages after this checkpoint."
 const CHECKPOINT_CLOSE = "</conversation-checkpoint>"
 const OMITTED_NOTE = "[Earlier conversation history was omitted to fit Antigravity's prompt size limit.]"
 

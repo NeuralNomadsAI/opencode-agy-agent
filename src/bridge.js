@@ -24,7 +24,7 @@ function forward(line) {
     const message = JSON.parse(line)
     if (message.id === undefined) return
     process.stdout.write(
-      JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32603, message: `OpenCode is unreachable: ${error.message}` } }) + "\n",
+      JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32603, message: `oc is unreachable: ${error.message}` } }) + "\n",
     )
   })
   request.end(line)

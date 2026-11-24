@@ -11,21 +11,21 @@ import * as History from "./history.js"
 export const IDLE_MS = 5 * 60_000
 // Tool calls that arrive this close together end the same OpenCode step.
 const QUIET_MS = 150
-const PREFIX = "mcp_opencode_"
+const PREFIX = "mcp_oc_"
 const BRIDGE = fileURLToPath(new URL("./bridge.js", import.meta.url))
 const CANCELLED = { content: [{ type: "text", text: "Cancelled by user." }], isError: true }
 
 const RUNTIME =
-  "<runtime_info>You are running in OpenCode through the Antigravity CLI. Mention this only when asked.</runtime_info>"
+  "<runtime_info>You are running in oc through the Antigravity CLI. Mention this only when asked.</runtime_info>"
 // agy's built-in tools cannot be switched off over ACP, so they are ruled out here, like Claude Agent removes them.
 const toolsRule = (prefix) =>
-  `Your built-in tools (read_file, write_file, edit_file, run_command, search_web, invoke_subagent and the others) are unavailable here: never call them. Use only the tools whose names start with ${prefix}. They are OpenCode's tools and run with the user's permissions.`
+  `Your built-in tools (read_file, write_file, edit_file, run_command, search_web, invoke_subagent and the others) are unavailable here: never call them. Use only the tools whose names start with ${prefix}. They are oc's tools and run with the user's permissions.`
 const SIDE_RULE = "Do not use any tool. Answer with text only."
 
 // Per-session MCP server name: agy shares MCP names across sessions in one process and keeps old names on
-// session/resume, so a fixed "opencode" name causes resumed sessions to see another session's bridge.
+// session/resume, so a fixed server name causes resumed sessions to see another session's bridge.
 export function serverName(sessionID) {
-  return `opencode_${createHash("sha256").update(sessionID).digest("hex").slice(0, 8)}`
+  return `oc_${createHash("sha256").update(sessionID).digest("hex").slice(0, 8)}`
 }
 
 export function toolPrefix(sessionID) {
@@ -334,7 +334,7 @@ export class Sessions {
         return {
           protocolVersion: message.params?.protocolVersion ?? "2025-06-18",
           capabilities: { tools: {} },
-          serverInfo: { name: entry?.server ?? "opencode", version: "1.0.0" },
+          serverInfo: { name: entry?.server ?? "oc", version: "1.0.0" },
         }
       case "tools/list":
         return {
