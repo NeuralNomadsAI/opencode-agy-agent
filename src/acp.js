@@ -5,8 +5,21 @@ import os from "node:os"
 import path from "node:path"
 import pkg from "../package.json" with { type: "json" }
 
-// A separate app-data folder keeps agy's own CLI settings and history out of OpenCode's sessions.
+// A separate app-data folder keeps agy's own CLI settings and history out of OpenCode's sessions. The Google
+// sign-in is not in it: every agy process reads the same OS keyring entry, the one `agy` and Antigravity write.
 const APP_DATA_DIR = "opencode-agent"
+const LOG_DIR = path.join(os.homedir(), ".gemini", APP_DATA_DIR, "log")
+
+// The account an agy process signed in with, from its own log `acp-server-<time>-<pid>.log`.
+export function signedInAccount(pid, dir = LOG_DIR) {
+  try {
+    const file = fs.readdirSync(dir).find((name) => name.endsWith(`-${pid}.log`))
+    const text = file ? fs.readFileSync(path.join(dir, file), "utf8") : ""
+    return [...text.matchAll(/authenticated successfully as (\S+)/g)].at(-1)?.[1]
+  } catch {
+    return undefined
+  }
+}
 
 export function executable() {
   if (process.env.AGY_PATH) return process.env.AGY_PATH
@@ -28,6 +41,7 @@ export class AcpError extends Error {
 export class Agy {
   #child
   #ready
+  #started = 0
   #buffer = ""
   #next = 0
   #pending = new Map()
@@ -41,6 +55,7 @@ export class Agy {
       windowsHide: true,
     })
     this.#child = child
+    this.#started = Date.now()
     child.stdout.setEncoding("utf8")
     child.stdout.on("data", (chunk) => this.#read(chunk))
     child.stderr.resume()
@@ -65,6 +80,14 @@ export class Agy {
     return this.#child !== undefined
   }
 
+  get age() {
+    return this.#child ? Date.now() - this.#started : 0
+  }
+
+  get account() {
+    return this.#child && signedInAccount(this.#child.pid)
+  }
+
   request(method, params) {
     const child = this.#child
     if (!child) return Promise.reject(new Error("agy is not running"))
@@ -79,9 +102,9 @@ export class Agy {
     this.#child?.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n")
   }
 
-  stop() {
+  stop(reason = "agy was stopped") {
     const child = this.#child
-    if (child) this.#exit(child, new Error("agy was stopped"))
+    if (child) this.#exit(child, new Error(reason))
     child?.kill()
   }
 

@@ -9,6 +9,13 @@ import { Agy } from "./acp.js"
 import * as History from "./history.js"
 
 export const IDLE_MS = 5 * 60_000
+// agy refreshes its Google token into the OS keyring it shares with `agy` and Antigravity, so a long-lived process
+// writes its account back over a newer sign-in. It restarts between turns once this old.
+export const MAX_AGE_MS = 15 * 60_000
+// agy reports these as the turn's only text. A restart picks up an account switched since it started.
+const REFUSAL = /^\s*⚠.*(quota reached|not logged into Antigravity)/is
+const RETRY = Symbol("retry")
+const RESTARTED = "agy restarted to pick up the Antigravity account signed in with agy; send the message again"
 // Tool calls that arrive this close together end the same OpenCode step.
 const QUIET_MS = 150
 const PREFIX = "mcp_oc_"
@@ -102,7 +109,14 @@ export class Sessions {
     const messages = History.conversation(request.prompt)
     try {
       if (entry.turn && !this.#continue(entry, messages)) await this.#cancel(entry)
-      if (!entry.turn) await this.#begin(entry, request, messages)
+      if (entry.turn) return await this.#step(entry, request, messages)
+      if (this.agy.age > MAX_AGE_MS && ![...this.#entries.values()].some((item) => item.turn)) this.agy.stop()
+      const before = entry.state
+      await this.#begin(entry, request, messages)
+      if ((await this.#step(entry, request, messages, true)) !== RETRY) return
+      this.agy.stop(RESTARTED)
+      entry.state = before
+      await this.#begin(entry, request, messages)
       await this.#step(entry, request, messages)
     } finally {
       if (entry.side) await this.#forget(entry)
@@ -267,12 +281,28 @@ export class Sessions {
     return { name: entry.server, command: process.execPath, args: [BRIDGE], env }
   }
 
-  async #step(entry, request, messages) {
+  // RETRY, without emitting anything, when `retry` allows it and agy refused the whole turn for its account.
+  async #step(entry, request, messages, retry = false) {
     const turn = entry.turn
     const stream = output(request.emit)
     let called = false
+    let refusal
+    const account = () => {
+      const name = this.agy.account
+      return name ? `\n\n(Antigravity account: ${name}. Switch accounts with \`agy\`, then send again.)` : ""
+    }
     while (true) {
       const event = await turn.next(called ? QUIET_MS : undefined, request.signal)
+      const text = event?.kind === "update" && event.update.sessionUpdate === "agent_message_chunk" &&
+        event.update.content?.type === "text" ? event.update.content.text : undefined
+      if (text !== undefined && !stream.started && refusal === undefined && REFUSAL.test(text)) {
+        refusal = text
+        continue
+      }
+      if (refusal !== undefined && event?.kind !== "end") {
+        stream.text(refusal)
+        refusal = undefined
+      }
       if (event === undefined) {
         // agy waits for these results; OpenCode runs the tools and calls the model again.
         entry.mark = messages.length
@@ -282,10 +312,16 @@ export class Sessions {
       if (event.kind === "abort") return this.#cancel(entry)
       if (event.kind === "fail") {
         entry.turn = undefined
-        throw event.error
+        if (!REFUSAL.test(`⚠ ${event.error?.message}`) || stream.started) throw event.error
+        if (retry) return RETRY
+        throw new Error(event.error.message + account())
       }
       if (event.kind === "end") {
         entry.turn = undefined
+        if (refusal !== undefined) {
+          if (retry) return RETRY
+          stream.text(refusal + account())
+        }
         const reason = event.result?.stopReason
         stream.finish(
           { unified: reason === "max_tokens" ? "length" : reason === "refusal" ? "content-filter" : "stop", raw: reason },
@@ -380,10 +416,15 @@ function usage(used, totals) {
 }
 
 // AI SDK stream parts for one step.
-function output(emit) {
+function output(write) {
   let open
   let count = 0
+  let started = false
   const native = new Set()
+  const emit = (part) => {
+    started = true
+    write(part)
+  }
   const close = () => {
     if (!open) return
     emit({ type: `${open.type}-end`, id: open.id })
@@ -398,6 +439,9 @@ function output(emit) {
     emit({ type: `${type}-delta`, id: open.id, delta: text })
   }
   return {
+    get started() {
+      return started
+    },
     text: (text) => delta("text", text),
     reasoning: (text) => delta("reasoning", text),
     call(event) {
