@@ -3,6 +3,7 @@
 import { Model, Plugin } from "@opencode/plugin"
 import { DIRECTORY_HEADER, KIND_HEADER, PROVIDER_ID, RUNTIME, SESSION_HEADER } from "./model.js"
 import { Sessions } from "./sessions.js"
+import { USAGE_RPC, Usage } from "./usage.js"
 
 const PACKAGE = "aisdk:" + new URL("./model.js", import.meta.url).href
 const CATALOG_KEY = "models"
@@ -29,6 +30,7 @@ export default Plugin.define({
   id: "opencode-agy-agent",
   async setup(ctx) {
     const sessions = (globalThis[RUNTIME] ??= new Sessions(ctx.storage))
+    const usage = (sessions.usage ??= new Usage())
     owners++
     const saved = await ctx.storage.get(CATALOG_KEY)
     let catalog = Array.isArray(saved) && saved.length > 0 ? saved : DEFAULT_CATALOG
@@ -60,6 +62,11 @@ export default Plugin.define({
         models: catalog.map(toModel),
       })
     })
+    if (ctx.rpc?.register) {
+      await ctx.rpc.register(USAGE_RPC, {
+        read: (input, call) => usage.read({ modelId: input?.modelId, catalog, signal: call.signal }),
+      })
+    }
 
     const scope = { providerID: PROVIDER_ID }
     await ctx.session.hook(
@@ -97,6 +104,7 @@ export default Plugin.define({
     return async () => {
       await events[Symbol.asyncIterator]?.().return?.()
       if (--owners > 0) return
+      usage.clear()
       sessions.close()
       delete globalThis[RUNTIME]
     }
