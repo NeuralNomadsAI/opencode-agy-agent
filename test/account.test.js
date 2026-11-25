@@ -3,7 +3,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
-import { signedInAccount } from "../src/acp.js"
+import { LOGIN_MARKER, loginCommand, signedInAccount, signedInSince } from "../src/acp.js"
 import { MAX_AGE_MS, Sessions } from "../src/sessions.js"
 
 const QUOTA = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 143h.\n"
@@ -15,6 +15,7 @@ class FakeAgy {
   processes = 0
   running = false
   age = 0
+  outdated = false
   account = "old@example.com"
   constructor(refusals) {
     this.refusals = refusals
@@ -77,6 +78,38 @@ test("an agy process older than MAX_AGE_MS restarts before a new turn", async ()
   agy.age = MAX_AGE_MS + 1
   assert.equal(await run(agy), "hello")
   assert.equal(agy.processes, 2)
+})
+
+test("a sign-in since agy started restarts it before a new turn", async () => {
+  const agy = new FakeAgy(0)
+  await agy.start()
+  agy.outdated = true
+  assert.equal(await run(agy), "hello")
+  assert.equal(agy.processes, 2)
+})
+
+test("signedInSince sees only login logs written after the given time", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-log-"))
+  const login = path.join(dir, "acp-login-20261125_000000-1.log")
+  fs.writeFileSync(path.join(dir, "acp-server-20261125_000000-2.log"), "")
+  assert.equal(signedInSince(0, dir), false)
+  fs.writeFileSync(login, "")
+  const written = fs.statSync(login).mtimeMs
+  assert.equal(signedInSince(written - 1, dir), true)
+  assert.equal(signedInSince(written, dir), false)
+  fs.rmSync(dir, { recursive: true })
+})
+
+test("loginCommand sends agy's output to stderr and prints only a marker, whatever the agy path", () => {
+  const [sh, flag, script, exe] = loginCommand("/opt/my agy/agy", "linux")
+  assert.deepEqual([sh, flag, exe], ["/bin/sh", "-c", "/opt/my agy/agy"])
+  assert.equal(script, `"$0" acp --login --app-data-dir opencode-agent 1>&2 && echo ${LOGIN_MARKER}`)
+  const windows = loginCommand("C:\\Users\\O'Brien Smith\\agy.exe", "win32")
+  assert.deepEqual(windows.slice(0, 4), ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand"])
+  const decoded = Buffer.from(windows[4], "base64").toString("utf16le")
+  assert.match(decoded, /^& 'C:\\Users\\O''Brien Smith\\agy\.exe' acp --login --app-data-dir opencode-agent \|/)
+  assert.match(decoded, /exit \$LASTEXITCODE/)
+  assert.ok(decoded.endsWith(`'${LOGIN_MARKER}'`))
 })
 
 test("signedInAccount reads the last sign-in from this process's own log", () => {

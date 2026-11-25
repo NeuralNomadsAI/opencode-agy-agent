@@ -110,7 +110,9 @@ export class Sessions {
     try {
       if (entry.turn && !this.#continue(entry, messages)) await this.#cancel(entry)
       if (entry.turn) return await this.#step(entry, request, messages)
-      if (this.agy.age > MAX_AGE_MS && ![...this.#entries.values()].some((item) => item.turn)) this.agy.stop()
+      if ((this.agy.age > MAX_AGE_MS || this.agy.outdated) && ![...this.#entries.values()].some((item) => item.turn)) {
+        this.agy.stop()
+      }
       const before = entry.state
       await this.#begin(entry, request, messages)
       if ((await this.#step(entry, request, messages, true)) !== RETRY) return
@@ -289,7 +291,9 @@ export class Sessions {
     let refusal
     const account = () => {
       const name = this.agy.account
-      return name ? `\n\n(Antigravity account: ${name}. Switch accounts with \`agy\`, then send again.)` : ""
+      return name
+        ? `\n\n(Antigravity account: ${name}. Switch accounts by connecting Antigravity Agent again, then send again.)`
+        : ""
     }
     while (true) {
       const event = await turn.next(called ? QUIET_MS : undefined, request.signal)

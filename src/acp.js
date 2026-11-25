@@ -7,8 +7,30 @@ import pkg from "../package.json" with { type: "json" }
 
 // A separate app-data folder keeps agy's own CLI settings and history out of OpenCode's sessions. The Google
 // sign-in is not in it: every agy process reads the same OS keyring entry, the one `agy` and Antigravity write.
-const APP_DATA_DIR = "opencode-agent"
+export const APP_DATA_DIR = "opencode-agent"
 const LOG_DIR = path.join(os.homedir(), ".gemini", APP_DATA_DIR, "log")
+
+// Google sign-in in the browser; agy saves the account to the shared keyring, then exits. OpenCode stores a command's
+// stdout as the connection's key and shows its stderr while waiting, so agy's own output goes to stderr and the key
+// is a fixed marker.
+export const LOGIN_MARKER = "agy-signed-in"
+export function loginCommand(exe = executable(), platform = process.platform) {
+  const args = `acp --login --app-data-dir ${APP_DATA_DIR}`
+  if (platform !== "win32") return ["/bin/sh", "-c", `"$0" ${args} 1>&2 && echo ${LOGIN_MARKER}`, exe]
+  const script = `& '${exe.replaceAll("'", "''")}' ${args} | ForEach-Object { [Console]::Error.WriteLine($_) }
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+'${LOGIN_MARKER}'`
+  return ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")]
+}
+
+// Whether `agy acp --login` signed someone in after `time` (it logs to `acp-login-<time>-<pid>.log`).
+export function signedInSince(time, dir = LOG_DIR) {
+  try {
+    return fs.readdirSync(dir).some((name) => name.startsWith("acp-login-") && fs.statSync(path.join(dir, name)).mtimeMs > time)
+  } catch {
+    return false
+  }
+}
 
 // The account an agy process signed in with, from its own log `acp-server-<time>-<pid>.log`.
 export function signedInAccount(pid, dir = LOG_DIR) {
@@ -69,7 +91,7 @@ export class Agy {
         clientInfo: { name: "oc-agy-agent", version: pkg.version },
       }),
       exited.then(() => {
-        throw new Error("Install the Antigravity CLI (agy) and sign in with `agy` first")
+        throw new Error("Install the Antigravity CLI (agy), then connect Antigravity Agent to sign in")
       }),
     ])
     this.#ready.catch(() => this.stop())
@@ -86,6 +108,11 @@ export class Agy {
 
   get account() {
     return this.#child && signedInAccount(this.#child.pid)
+  }
+
+  // A sign-in since this process started, which it would otherwise overwrite with its old account.
+  get outdated() {
+    return Boolean(this.#child) && signedInSince(this.#started)
   }
 
   request(method, params) {

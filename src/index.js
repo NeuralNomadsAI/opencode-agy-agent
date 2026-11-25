@@ -1,6 +1,7 @@
 // Antigravity Agent: an OpenCode provider that runs your signed-in `agy` CLI over ACP, the way Claude Agent runs
 // `claude`. agy keeps its own system prompt and conversation; OpenCode adds its instructions and tools.
 import { Model, Plugin } from "@opencode/plugin"
+import { loginCommand } from "./acp.js"
 import { DIRECTORY_HEADER, KIND_HEADER, PROVIDER_ID, RUNTIME, SESSION_HEADER } from "./model.js"
 import { Sessions } from "./sessions.js"
 import { USAGE_RPC, Usage } from "./usage.js"
@@ -46,14 +47,14 @@ export default Plugin.define({
       await ctx.provider.reload()
     }
 
-    // Like Claude Agent, connecting only records that the user chose agy. The Google sign-in belongs to `agy`.
+    // Connecting signs in with Google through agy, which every agy process, `agy` and Antigravity share.
     await ctx.integration.transform((editor) => {
       editor.update(PROVIDER_ID, (integration) => {
         integration.name = "Antigravity Agent"
       })
       editor.method.update({
         integrationID: PROVIDER_ID,
-        method: { id: "agy-login", type: "external", label: "Antigravity CLI login (agy)" },
+        method: { id: "agy-login", type: "command", label: "Sign in with Google (agy)", command: loginCommand() },
       })
     })
     await ctx.provider.transform((editor) => {
