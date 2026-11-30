@@ -24,15 +24,17 @@ const DEFAULT_CATALOG = [
 ].map(([id, name]) => ({ id, name }))
 const THOUGHT_LEVELS = ["low", "medium", "high", "xhigh"]
 const CONTEXT = 1_048_576
-
-let owners = 0
+// A hot reload can briefly leave the shared runtime without a plugin instance.
+const UNLOAD_GRACE_MS = 30_000
 
 export default Plugin.define({
   id: "opencode-agy-agent",
   async setup(ctx) {
+    // Shared with every location and every loaded version of this plugin, through `globalThis`.
     const sessions = (globalThis[RUNTIME] ??= new Sessions(ctx.storage))
     const usage = (sessions.usage ??= new Usage())
-    owners++
+    clearTimeout(sessions.unloading)
+    sessions.owners = (sessions.owners ?? 0) + 1
     const saved = await ctx.storage.get(CATALOG_KEY)
     let catalog = Array.isArray(saved) && saved.length > 0 ? saved : DEFAULT_CATALOG
 
@@ -104,10 +106,14 @@ export default Plugin.define({
 
     return async () => {
       await events[Symbol.asyncIterator]?.().return?.()
-      if (--owners > 0) return
-      usage.clear()
-      sessions.close()
-      delete globalThis[RUNTIME]
+      if (--sessions.owners > 0) return
+      sessions.unloading = setTimeout(() => {
+        if (sessions.owners > 0) return
+        usage.clear()
+        sessions.close()
+        if (globalThis[RUNTIME] === sessions) delete globalThis[RUNTIME]
+      }, UNLOAD_GRACE_MS)
+      sessions.unloading.unref?.()
     }
   },
 })
