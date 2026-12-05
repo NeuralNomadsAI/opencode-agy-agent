@@ -2,26 +2,23 @@
 // `claude`. agy keeps its own system prompt and conversation; OpenCode adds its instructions and tools.
 import { Model, Plugin } from "@opencode/plugin"
 import { loginCommand } from "./acp.js"
-import { DIRECTORY_HEADER, KIND_HEADER, PROVIDER_ID, RUNTIME, SESSION_HEADER } from "./model.js"
+import { DIRECTORY_HEADER, KIND_HEADER, PROVIDER_ID, RUNTIME, SESSION_HEADER, isGeminiModel } from "./model.js"
 import { Sessions } from "./sessions.js"
 import { USAGE_RPC, Usage } from "./usage.js"
 
 const PACKAGE = "aisdk:" + new URL("./model.js", import.meta.url).href
 const CATALOG_KEY = "models"
-// agy 1.5.15's list for a Google AI Ultra account, used until agy reports its own.
+// Only for the first launch: agy 1.5.24's Gemini list for a Google AI Ultra account. The first agy session replaces
+// it with the list agy reports for the signed-in account.
 const DEFAULT_CATALOG = [
   ["gemini-4-neon", "Gemini 4 Neon"],
   ["gemini-4-carbon", "Gemini 4 Carbon"],
-  ["gemini-4-argon", "Gemini 4 Argon"],
   ["gemini-4-hydrogen", "Gemini 4 Hydrogen"],
   ["gemini-pro-orchestrator-neon", "Gemini Pro Orchestrator Neon"],
   ["gemini-pro-orchestrator", "Gemini Pro Orchestrator"],
   ["gemini-pro-orchestrator-argon", "Gemini Pro Orchestrator Argon"],
-  ["gemini-3.8-flash", "Gemini 3.8 Flash"],
-  ["claude-opus-5-5", "Claude Opus 5.5"],
-  ["claude-sonnet-5-5", "Claude Sonnet 5.5"],
-  ["gpt-oss-120b-medium", "GPT-OSS 120B"],
 ].map(([id, name]) => ({ id, name }))
+const geminiOnly = (models) => models.filter((model) => isGeminiModel(model?.id))
 const THOUGHT_LEVELS = ["low", "medium", "high", "xhigh"]
 const CONTEXT = 1_048_576
 // A hot reload can briefly leave the shared runtime without a plugin instance.
@@ -36,13 +33,14 @@ export default Plugin.define({
     clearTimeout(sessions.unloading)
     sessions.owners = (sessions.owners ?? 0) + 1
     const saved = await ctx.storage.get(CATALOG_KEY)
-    let catalog = Array.isArray(saved) && saved.length > 0 ? saved : DEFAULT_CATALOG
+    let catalog = geminiOnly(Array.isArray(saved) ? saved : [])
+    if (catalog.length === 0) catalog = DEFAULT_CATALOG
 
     // Every new agy session lists the account's models, which keeps the picker current without a separate check.
     sessions.onModels = async (options) => {
       const listed = options?.find((option) => option.id === "model")?.options
-      if (!listed?.length) return
-      const next = listed.map((option) => ({ id: option.value, name: option.name ?? option.value }))
+      const next = geminiOnly((listed ?? []).map((option) => ({ id: option.value, name: option.name ?? option.value })))
+      if (next.length === 0) return
       if (JSON.stringify(next) === JSON.stringify(catalog)) return
       catalog = next
       await ctx.storage.set(CATALOG_KEY, catalog)

@@ -7,6 +7,10 @@ export const SESSION_HEADER = "x-agy-agent-session"
 export const DIRECTORY_HEADER = "x-agy-agent-directory"
 const THOUGHT_LEVELS = ["low", "medium", "high", "xhigh"]
 
+// Google's ACP documentation offers third-party models (Claude, GPT-OSS) only to a few named clients, and Gemini
+// models to every client. Listing only Gemini also keeps "Opus" from ever resolving to the Antigravity quota.
+export const isGeminiModel = (id) => typeof id === "string" && id.startsWith("gemini-")
+
 // opencode spreads the model's settings (here a variant's `thoughtLevel`) into these options.
 export function createAgyAgent(options = {}) {
   return { languageModel: (modelID) => new AgyAgentModel(modelID, options) }
@@ -18,6 +22,7 @@ class AgyAgentModel {
   supportedUrls = {}
 
   constructor(modelId, options) {
+    if (!isGeminiModel(modelId)) throw new Error(`Antigravity Agent only runs Gemini models, not ${modelId}`)
     this.modelId = modelId
     const thought = options.thoughtLevel
     if (thought !== undefined && !THOUGHT_LEVELS.includes(thought))
