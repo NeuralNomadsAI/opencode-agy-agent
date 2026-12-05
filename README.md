@@ -57,9 +57,6 @@ runtime, repurposing the harness as a raw model proxy, and sharing entitlements 
 around those lines: it uses only `agy`'s documented interfaces, runs the `agy` binary unmodified, keeps credentials inside `agy`, and
 serves the one account signed in on your machine.
 
-This is our reading of Google's published terms, not an endorsement by Google. The terms are the reference: read the
-current version before you use the plugin.
-
 ## License
 
 MIT
