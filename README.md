@@ -39,9 +39,6 @@ are never listed, and a request for one is refused, even when your Google AI pla
 > Gemini models are available in every client. Third-party models are only offered to JetBrains IDEs (including
 > JetBrains Air), Android Studio, Android Performance Analyzer, Zed, and Xcode.
 
-This also means a model named "Opus" or "Sonnet" in OpenCode can never run on your Antigravity quota. Use that
-model's own provider for it.
-
 ## Google's terms
 
 Section 6 of the [Google Antigravity Additional Terms of Service](https://antigravity.google/terms), as read on
