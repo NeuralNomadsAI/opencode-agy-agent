@@ -3,7 +3,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
-import { LOGIN_MARKER, loginCommand, signedInAccount, signedInSince } from "../src/acp.js"
+import { LOGIN_MARKER, loginCommand, signIn, signedInAccount, signedInSince } from "../src/acp.js"
 import { MAX_AGE_MS, Sessions } from "../src/sessions.js"
 
 const QUOTA = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 143h.\n"
@@ -105,28 +105,56 @@ test("models() reads agy's list from a session it closes, on an agy restarted af
   assert.deepEqual(agy.closed, ["agy-2"])
 })
 
-test("signedInSince sees only login logs written after the given time", () => {
+test("signedInSince recognizes a successful terminal sign-in, not just an attempt", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-log-"))
+  t.after(() => fs.rmSync(dir, { recursive: true }))
   const login = path.join(dir, "acp-login-20261125_000000-1.log")
   fs.writeFileSync(path.join(dir, "acp-server-20261125_000000-2.log"), "")
   assert.equal(signedInSince(0, dir), false)
-  fs.writeFileSync(login, "")
+  fs.writeFileSync(login, "login cancelled: no authorization code was entered")
+  assert.equal(signedInSince(0, dir), false)
+  fs.writeFileSync(login, "OAuth: authenticated successfully as someone@example.com")
   const written = fs.statSync(login).mtimeMs
   assert.equal(signedInSince(written - 1, dir), true)
   assert.equal(signedInSince(written, dir), false)
-  fs.rmSync(dir, { recursive: true })
 })
 
-test("loginCommand sends agy's output to stderr and prints only a marker, whatever the agy path", () => {
-  const [sh, flag, script, exe] = loginCommand("/opt/my agy/agy", "linux")
-  assert.deepEqual([sh, flag, exe], ["/bin/sh", "-c", "/opt/my agy/agy"])
-  assert.equal(script, `"$0" acp --login --app-data-dir opencode-agent 1>&2 && echo ${LOGIN_MARKER}`)
-  const windows = loginCommand("C:\\Users\\O'Brien Smith\\agy.exe", "win32")
+test("the Connect command launches the browser sign-in helper, including under bundled OpenCode", () => {
+  const [node, script] = loginCommand("/opt/my node/node", "linux", false)
+  assert.equal(node, "/opt/my node/node")
+  assert.equal(path.basename(script), "login.js")
+  assert.deepEqual(loginCommand("/opt/my opencode/opencode", "linux", true), [
+    "/usr/bin/env", "BUN_BE_BUN=1", "/opt/my opencode/opencode", script,
+  ])
+  const windows = loginCommand("C:\\Users\\O'Brien Smith\\opencode.exe", "win32", true)
   assert.deepEqual(windows.slice(0, 4), ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand"])
   const decoded = Buffer.from(windows[4], "base64").toString("utf16le")
-  assert.match(decoded, /^& 'C:\\Users\\O''Brien Smith\\agy\.exe' acp --login --app-data-dir opencode-agent \|/)
+  assert.match(decoded, /\$env:BUN_BE_BUN = '1'/)
+  assert.match(decoded, /& 'C:\\Users\\O''Brien Smith\\opencode\.exe' '.*login\.js'/)
   assert.match(decoded, /exit \$LASTEXITCODE/)
-  assert.ok(decoded.endsWith(`'${LOGIN_MARKER}'`))
+})
+
+test("browser sign-in uses ACP and only signals a connection after agy confirms it", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-log-"))
+  t.after(() => fs.rmSync(dir, { recursive: true }))
+  let stopCount = 0
+  const agy = {
+    start: async () => ({ authMethods: [{ id: "oauth-personal" }] }),
+    stop: () => stopCount++,
+    request: async (method, params) => {
+      assert.equal(method, "authenticate")
+      assert.deepEqual(params, { methodId: "oauth-personal" })
+      assert.equal(signedInSince(0, dir), false)
+      throw new Error("Sign-in was cancelled")
+    },
+  }
+  await assert.rejects(signIn(agy, dir), /cancelled/)
+  assert.equal(signedInSince(0, dir), false)
+  assert.equal(stopCount, 1)
+  agy.request = async () => ({})
+  assert.equal(await signIn(agy, dir), LOGIN_MARKER)
+  assert.equal(signedInSince(0, dir), true)
+  assert.equal(stopCount, 2)
 })
 
 test("signedInAccount reads the last sign-in from this process's own log", () => {

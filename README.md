@@ -18,8 +18,8 @@ documents for Zed, JetBrains IDEs, Xcode and other ACP clients. It is not affili
    }
    ```
 
-3. In OpenCode, connect **Antigravity Agent** and choose **Sign in with Google (agy)**. This runs `agy acp --login`:
-   Google's sign-in opens in your browser and `agy` keeps the account. Connect again to switch accounts.
+3. In OpenCode, connect **Antigravity Agent** and choose **Sign in with Google (agy)**. The ACP agent opens Google
+   sign-in in the browser on the machine running `agy` and keeps the account. Connect again to switch accounts.
 
 ## How it works
 

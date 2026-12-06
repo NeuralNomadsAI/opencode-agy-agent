@@ -3,6 +3,7 @@ import { spawn } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { fileURLToPath } from "node:url"
 import pkg from "../package.json" with { type: "json" }
 
 // A separate app-data folder keeps agy's own CLI settings and history out of OpenCode's sessions. The Google
@@ -10,25 +11,51 @@ import pkg from "../package.json" with { type: "json" }
 export const APP_DATA_DIR = "opencode-agent"
 const LOG_DIR = path.join(os.homedir(), ".gemini", APP_DATA_DIR, "log")
 
-// Google sign-in in the browser; agy saves the account to the shared keyring, then exits. OpenCode stores a command's
-// stdout as the connection's key and shows its stderr while waiting, so agy's own output goes to stderr and the key
-// is a fixed marker.
+// OpenCode runs connection commands without a terminal and stores their stdout as a key.
 export const LOGIN_MARKER = "agy-signed-in"
-export function loginCommand(exe = executable(), platform = process.platform) {
-  const args = `acp --login --app-data-dir ${APP_DATA_DIR}`
-  if (platform !== "win32") return ["/bin/sh", "-c", `"$0" ${args} 1>&2 && echo ${LOGIN_MARKER}`, exe]
-  const script = `& '${exe.replaceAll("'", "''")}' ${args} | ForEach-Object { [Console]::Error.WriteLine($_) }
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-'${LOGIN_MARKER}'`
+const LOGIN_SCRIPT = fileURLToPath(new URL("./login.js", import.meta.url))
+export function loginCommand(runtime = process.execPath, platform = process.platform, bun = Boolean(process.versions.bun)) {
+  if (!bun) return [runtime, LOGIN_SCRIPT]
+  // With the bundled OpenCode binary, opt in to Bun's script runner.
+  if (platform !== "win32") return ["/usr/bin/env", "BUN_BE_BUN=1", runtime, LOGIN_SCRIPT]
+  const quote = (arg) => `'${arg.replaceAll("'", "''")}'`
+  const script = `$env:BUN_BE_BUN = '1'
+& ${quote(runtime)} ${quote(LOGIN_SCRIPT)}
+exit $LASTEXITCODE`
   return ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")]
 }
 
-// Whether `agy acp --login` signed someone in after `time` (it logs to `acp-login-<time>-<pid>.log`).
+// Browser sign-in records success explicitly. For terminal sign-in, read only recent agy login logs.
 export function signedInSince(time, dir = LOG_DIR) {
   try {
-    return fs.readdirSync(dir).some((name) => name.startsWith("acp-login-") && fs.statSync(path.join(dir, name)).mtimeMs > time)
+    return fs.readdirSync(dir).some((name) => {
+      if (name !== LOGIN_MARKER && !/^acp-login-.*\.log$/.test(name)) return false
+      const file = path.join(dir, name)
+      return fs.statSync(file).mtimeMs > time &&
+        (name === LOGIN_MARKER || fs.readFileSync(file, "utf8").includes("authenticated successfully as "))
+    })
   } catch {
     return false
+  }
+}
+
+export async function signIn(agy = new Agy(), dir = LOG_DIR, signal = AbortSignal.timeout(5 * 60_000)) {
+  const abort = () => agy.stop("Antigravity sign-in timed out. Try connecting again.")
+  signal.throwIfAborted()
+  signal.addEventListener("abort", abort, { once: true })
+  try {
+    const hello = await agy.start()
+    if (!hello.authMethods?.some(({ id }) => id === "oauth-personal")) {
+      throw new Error("This Antigravity CLI does not offer Google browser sign-in over ACP.")
+    }
+    await agy.request("authenticate", { methodId: "oauth-personal" })
+    signal.throwIfAborted()
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, LOGIN_MARKER), "")
+    return LOGIN_MARKER
+  } finally {
+    signal.removeEventListener("abort", abort)
+    agy.stop()
   }
 }
 
