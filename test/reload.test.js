@@ -4,7 +4,8 @@ import plugin from "../src/index.js"
 import { RUNTIME } from "../src/model.js"
 
 function context() {
-  const values = new Map()
+  // A saved list, so loading does not ask a real agy for one.
+  const values = new Map([["models", [{ id: "gemini-4-neon", name: "Gemini 4 Neon" }]]])
   return {
     storage: { get: async (key) => values.get(key), set: async (key, value) => values.set(key, value), remove: async () => {} },
     integration: { transform: async () => {} },

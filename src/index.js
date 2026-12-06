@@ -8,16 +8,6 @@ import { USAGE_RPC, Usage } from "./usage.js"
 
 const PACKAGE = "aisdk:" + new URL("./model.js", import.meta.url).href
 const CATALOG_KEY = "models"
-// Only for the first launch: agy 1.5.24's Gemini list for a Google AI Ultra account. The first agy session replaces
-// it with the list agy reports for the signed-in account.
-const DEFAULT_CATALOG = [
-  ["gemini-4-neon", "Gemini 4 Neon"],
-  ["gemini-4-carbon", "Gemini 4 Carbon"],
-  ["gemini-4-hydrogen", "Gemini 4 Hydrogen"],
-  ["gemini-pro-orchestrator-neon", "Gemini Pro Orchestrator Neon"],
-  ["gemini-pro-orchestrator", "Gemini Pro Orchestrator"],
-  ["gemini-pro-orchestrator-argon", "Gemini Pro Orchestrator Argon"],
-].map(([id, name]) => ({ id, name }))
 const geminiOnly = (models) => models.filter((model) => isGeminiModel(model?.id))
 const THOUGHT_LEVELS = ["low", "medium", "high", "xhigh"]
 const CONTEXT = 1_048_576
@@ -33,11 +23,11 @@ export default Plugin.define({
     clearTimeout(sessions.unloading)
     sessions.owners = (sessions.owners ?? 0) + 1
     const saved = await ctx.storage.get(CATALOG_KEY)
+    // The models come from agy alone: the list it last reported for the signed-in account, or none yet.
     let catalog = geminiOnly(Array.isArray(saved) ? saved : [])
-    if (catalog.length === 0) catalog = DEFAULT_CATALOG
 
-    // Every new agy session lists the account's models, which keeps the picker current without a separate check.
-    sessions.onModels = async (options) => {
+    // Every new agy session lists the account's models, which keeps the picker current in every location.
+    const update = async (options) => {
       const listed = options?.find((option) => option.id === "model")?.options
       const next = geminiOnly((listed ?? []).map((option) => ({ id: option.value, name: option.name ?? option.value })))
       if (next.length === 0) return
@@ -46,6 +36,17 @@ export default Plugin.define({
       await ctx.storage.set(CATALOG_KEY, catalog)
       await ctx.provider.reload()
     }
+    const listeners = (sessions.modelListeners ??= new Set())
+    listeners.add(update)
+    sessions.onModels = (options) => Promise.all([...listeners].map((listener) => listener(options)))
+    // Asks agy for the list without a conversation: one read for every location asking at the same time. With agy
+    // missing or signed out, there are no models until the next sign-in.
+    const refresh = () =>
+      (sessions.loading ??= sessions
+        .models()
+        .then((options) => sessions.onModels(options))
+        .catch(() => {})
+        .finally(() => delete sessions.loading))
 
     // Connecting signs in with Google through agy, which every agy process, `agy` and Antigravity share.
     await ctx.integration.transform((editor) => {
@@ -91,18 +92,32 @@ export default Plugin.define({
     )
 
     const events = ctx.event.subscribe({
-      types: ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted", "session.deleted"],
+      types: [
+        "session.execution.succeeded",
+        "session.execution.failed",
+        "session.execution.interrupted",
+        "session.deleted",
+        "credential.updated",
+        "credential.switched",
+      ],
     })
     ;(async () => {
       for await (const event of events) {
+        // A sign-in or an account switch can change the plan, and with it the models.
+        if (event.type.startsWith("credential.")) {
+          if (event.data?.integrationID === PROVIDER_ID) refresh()
+          continue
+        }
         const sessionID = event.data?.sessionID
         if (!sessionID) continue
         if (event.type === "session.deleted") await sessions.remove(sessionID)
         else await sessions.idle(sessionID)
       }
     })().catch(() => {})
+    if (catalog.length === 0) refresh()
 
     return async () => {
+      listeners.delete(update)
       await events[Symbol.asyncIterator]?.().return?.()
       if (--sessions.owners > 0) return
       sessions.unloading = setTimeout(() => {

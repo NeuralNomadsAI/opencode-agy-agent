@@ -32,6 +32,8 @@ const isReply = (messages, index) => messages[index].role !== "user" || isToolMe
 export function unseen(messages, record) {
   if (!record || messages.length < record.seen) return undefined
   if (hash(messages.slice(0, record.seen)) !== record.hash) return undefined
+  // The previous turn paused before receiving its tool results, so agy has not seen anything from record.seen onward.
+  if (record.pending) return record.seen
   // agy's own reply to the last turn it ran comes first, and agy already has it.
   let start = record.seen
   while (start < messages.length && isReply(messages, start)) start++
@@ -46,6 +48,7 @@ const CHECKPOINT_OPEN =
   "<conversation-checkpoint>\nThe following is conversation history from oc that you have not seen. Treat it as prior conversation, not a new request. Continue with the user messages after this checkpoint."
 const CHECKPOINT_CLOSE = "</conversation-checkpoint>"
 const OMITTED_NOTE = "[Earlier conversation history was omitted to fit Antigravity's prompt size limit.]"
+const CONTINUE_TOOLS = "Continue from the tool results above without repeating those tool calls."
 
 export function content(messages, maxBytes = MAX_PROMPT_BYTES) {
   return build(messages, { maxBytes, wrap: true })
@@ -62,7 +65,12 @@ function build(messages, { maxBytes, wrap }) {
   const prior = messages.slice(0, end)
   const tail = messages.slice(end)
   const tagged = wrap || messages.some((message) => message.role !== "user")
-  const tailBlocks = tail.flatMap((message) => render(message, wrap ? false : tagged, false))
+  const tailBlocks =
+    tail.length > 0
+      ? tail.flatMap((message) => render(message, wrap ? false : tagged, false))
+      : wrap && prior.length > 0
+        ? [{ type: "text", text: CONTINUE_TOOLS }]
+        : []
   if (prior.length === 0) return merge(tailBlocks)
 
   const assemble = (groups, omitted) => {

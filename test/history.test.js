@@ -78,3 +78,22 @@ test("transcript also respects MAX_PROMPT_BYTES and preserves trailing instructi
   assert.match(text, /middle/)
   assert.ok(text.includes("SUMMARIZE_THIS"))
 })
+
+test("unseen keeps pending tool results and content appends a continuation cue when no user turn follows", () => {
+  const initial = [user("ask me")]
+  const call = { role: "assistant", content: [{ type: "tool-call", toolCallId: "t1", toolName: "question", input: { q: "A or B?" } }] }
+  const after = [...initial, call, toolResult("t1", "question", "B")]
+
+  const normal = { agyID: "a1", seen: initial.length, hash: History.hash(initial), pending: false }
+  assert.equal(History.unseen(after, normal), after.length)
+
+  const paused = { ...normal, pending: true }
+  assert.equal(History.unseen(after, paused), initial.length)
+  assert.equal(History.unseen([...after, user("also note")], paused), initial.length)
+
+  const blocks = History.content(after.slice(initial.length))
+  const text = blocks.map((b) => b.text).join("\n")
+  assert.match(text, /"name":"question"/)
+  assert.match(text, /"value":"B"/)
+  assert.match(text, /Continue from the tool results above/)
+})

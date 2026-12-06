@@ -8,6 +8,8 @@ import { MAX_AGE_MS, Sessions } from "../src/sessions.js"
 
 const QUOTA = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 143h.\n"
 
+const OPTIONS = [{ id: "model", options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }] }]
+
 // An agy that refuses every prompt for its first `refusals` processes, then answers "hello".
 class FakeAgy {
   listeners = new Map()
@@ -32,8 +34,10 @@ class FakeAgy {
     for (const listener of this.listeners.values()) listener.exit(new Error(reason))
     this.listeners.clear()
   }
+  closed = []
   async request(method, params) {
-    if (method === "session/new") return { sessionId: `agy-${this.processes}` }
+    if (method === "session/new") return { sessionId: `agy-${this.processes}`, configOptions: OPTIONS }
+    if (method === "session/close") this.closed.push(params.sessionId)
     if (method !== "session/prompt") return {}
     const text = this.processes <= this.refusals ? QUOTA : "hello"
     this.listeners.get(params.sessionId).update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } })
@@ -86,6 +90,19 @@ test("a sign-in since agy started restarts it before a new turn", async () => {
   agy.outdated = true
   assert.equal(await run(agy), "hello")
   assert.equal(agy.processes, 2)
+})
+
+test("models() reads agy's list from a session it closes, on an agy restarted after a sign-in", async (t) => {
+  const agy = new FakeAgy(0)
+  await agy.start()
+  agy.outdated = true
+  const sessions = new Sessions()
+  sessions.agy = agy
+  t.after(() => sessions.close())
+  const options = await sessions.models()
+  assert.deepEqual(options, OPTIONS)
+  assert.equal(agy.processes, 2)
+  assert.deepEqual(agy.closed, ["agy-2"])
 })
 
 test("signedInSince sees only login logs written after the given time", () => {
