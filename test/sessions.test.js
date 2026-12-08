@@ -159,6 +159,26 @@ test("allows the session's own oc tools, eager or through call_mcp_tool, and rej
   assert.deepEqual(answers, ["allow_once", "allow_once", "allow_once", "allow_once", "reject_once", "reject_once"])
 })
 
+test("closes an idle session's agy conversation and resumes it on the next step", async (t) => {
+  const sessions = new Sessions(memoryStorage())
+  sessions.parkMs = 30
+  const agy = new FakeToolAgy()
+  sessions.agy = agy
+  t.after(() => sessions.close())
+  agy.handler = async (ctx) => {
+    ctx.emitText("ok")
+    ctx.finish({ stopReason: "end_turn" })
+  }
+
+  const first = [user("one")]
+  await runStep(sessions, "ses_park", first)
+  await wait(80)
+  assert.deepEqual(agy.closed, ["agy-1"])
+
+  await runStep(sessions, "ses_park", [...first, { role: "assistant", content: [{ type: "text", text: "ok" }] }, user("two")])
+  assert.deepEqual(agy.resumes, ["agy-1"])
+  assert.equal(agy.prompts.at(-1).sessionId, "agy-1")
+})
 test("pauses a waiting question turn before agy's MCP timeout and resumes the same agy session with the answer", async (t) => {
   const storage = memoryStorage()
   const sessions = new Sessions(storage)

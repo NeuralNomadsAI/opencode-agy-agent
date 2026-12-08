@@ -92,6 +92,7 @@ class Turn {
 export class Sessions {
   agy = new Agy()
   toolWaitMs = TOOL_WAIT_MS
+  parkMs = IDLE_MS
   #entries = new Map()
   #idle
   #token = randomUUID()
@@ -114,6 +115,7 @@ export class Sessions {
     clearTimeout(this.#idle)
     for (const entry of this.#entries.values()) {
       clearTimeout(entry.waiting)
+      clearTimeout(entry.parking)
       for (const resolve of entry.calls.values()) resolve(NO_REPLY)
       entry.calls.clear()
     }
@@ -130,6 +132,8 @@ export class Sessions {
     const messages = History.conversation(request.prompt)
     try {
       clearTimeout(entry.waiting)
+      clearTimeout(entry.parking)
+      await entry.closing
       await entry.pausing
       if (entry.turn && !this.#continue(entry, messages)) {
         const stale = entry.turn.done && entry.calls.size > 0
@@ -147,6 +151,7 @@ export class Sessions {
       await this.#step(entry, request, messages)
     } finally {
       if (entry.side) await this.#forget(entry)
+      else if (!entry.turn) this.#armPark(entry)
       this.#armIdle()
     }
   }
@@ -251,6 +256,7 @@ export class Sessions {
       for (const resolve of calls) resolve(NO_REPLY)
       // If agy had already finished or timed out on its own, drop the polluted conversation so OpenCode's history wins.
       if (alreadyDone || turn.stopReason !== "cancelled") await this.#forget(entry)
+      else this.#armPark(entry)
       this.#armIdle()
     })().finally(() => {
       if (entry.pausing === work) entry.pausing = undefined
@@ -515,6 +521,26 @@ export class Sessions {
       default:
         return {}
     }
+  }
+
+  // agy keeps one MCP bridge process per open conversation, so a session idle for IDLE_MS closes its agy
+  // conversation; the saved agy ID resumes it on the next step.
+  #armPark(entry) {
+    clearTimeout(entry.parking)
+    if (entry.side || !entry.live) return
+    entry.parking = setTimeout(() => void this.#park(entry), this.parkMs)
+    entry.parking.unref?.()
+  }
+
+  async #park(entry) {
+    if (entry.turn || entry.pausing || entry.calls.size > 0 || !entry.live) return
+    const agyID = entry.state?.agyID
+    entry.live = false
+    entry.config = {}
+    if (!agyID) return
+    this.agy.listeners.delete(agyID)
+    entry.closing = this.agy.request("session/close", { sessionId: agyID }).catch(() => {})
+    await entry.closing
   }
 
   #armIdle() {

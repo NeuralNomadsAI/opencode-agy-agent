@@ -1,6 +1,6 @@
 {
   "name": "opencode-agy-agent",
-  "version": "0.1.14",
+  "version": "0.1.15",
   "description": "OpenCode plugin that runs Google's unmodified Antigravity CLI (agy) through its documented ACP interface. Gemini models only; sign-in stays in agy.",
   "type": "module",
   "exports": {
