@@ -371,9 +371,17 @@ export class Sessions {
 
   #listen(entry) {
     this.agy.listeners.set(entry.state.agyID, {
-      update: (update) => entry.turn?.push({ kind: "update", update }),
+      update: (update) => {
+        // Register own call IDs now: agy can ask permission for a call before this turn consumes its update.
+        if (update.sessionUpdate?.startsWith("tool_call")) isOwnTool(update, entry)
+        entry.turn?.push({ kind: "update", update })
+      },
       // OpenCode asks its own permissions when it runs its tools.
-      permission: (params) => (isOwnTool(params.toolCall ?? {}, entry) ? "allow_once" : "reject_once"),
+      permission: (params) => {
+        if (isOwnTool({ ...params, ...params.toolCall }, entry)) return "allow_once"
+        console.error(`opencode-agy-agent: rejected agy tool permission ${JSON.stringify(params).slice(0, 600)}`)
+        return "reject_once"
+      },
       exit: (error) => {
         clearTimeout(entry.waiting)
         entry.live = false
