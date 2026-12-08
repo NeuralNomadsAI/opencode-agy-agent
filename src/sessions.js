@@ -51,12 +51,12 @@ export function toolName(name, prefix = PREFIX) {
 }
 
 // agy names an eager MCP tool `mcp_<server>_<tool>`; with many tools it calls them through its lazy
-// `call_mcp_tool` wrapper, whose input names the server instead. Its later updates carry only the call ID.
+// `call_mcp_tool` wrapper, which names the server (`<server>/<tool>`, or `ServerName` in its input)
+// instead. The server name is unique to this session. Later updates may carry only the call ID.
 const isOwnTool = (update, entry) => {
   if (!entry.prefix) return false
-  const own =
-    [update.name, update.title].some((value) => value?.includes(entry.prefix)) ||
-    update.rawInput?.ServerName === entry.server
+  const own = [update.name, update.title].some((value) => value?.includes(entry.prefix)) ||
+    JSON.stringify(update).includes(entry.server)
   if (own && update.toolCallId) entry.ownCalls.add(update.toolCallId)
   return own || entry.ownCalls.has(update.toolCallId)
 }

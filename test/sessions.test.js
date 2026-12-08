@@ -146,6 +146,7 @@ test("allows the session's own oc tools, eager or through call_mcp_tool, and rej
     answers = [
       ask({ toolCallId: "1", title: `${toolPrefix("ses_perm")}shell` }),
       ask({ toolCallId: "2", title: "call_mcp_tool", rawInput: { ServerName: server, ToolName: "shell", Arguments: {} } }),
+      ask({ toolCallId: "5", title: `${server}/read` }),
       ask({ toolCallId: "3", title: "call_mcp_tool", rawInput: { ServerName: serverName("ses_other"), ToolName: "shell" } }),
       ask({ toolCallId: "4", title: "run_command", rawInput: { CommandLine: "dir" } }),
     ]
@@ -153,7 +154,7 @@ test("allows the session's own oc tools, eager or through call_mcp_tool, and rej
   }
 
   await runStep(sessions, "ses_perm", [user("go")])
-  assert.deepEqual(answers, ["allow_once", "allow_once", "reject_once", "reject_once"])
+  assert.deepEqual(answers, ["allow_once", "allow_once", "allow_once", "reject_once", "reject_once"])
 })
 
 test("pauses a waiting question turn before agy's MCP timeout and resumes the same agy session with the answer", async (t) => {
