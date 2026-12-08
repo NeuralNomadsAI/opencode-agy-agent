@@ -50,7 +50,16 @@ export function toolName(name, prefix = PREFIX) {
   return name.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, limit - 11) + "_" + digest
 }
 
-const isOwnTool = (update, prefix) => Boolean(prefix) && [update.name, update.title].some((value) => value?.includes(prefix))
+// agy names an eager MCP tool `mcp_<server>_<tool>`; with many tools it calls them through its lazy
+// `call_mcp_tool` wrapper, whose input names the server instead. Its later updates carry only the call ID.
+const isOwnTool = (update, entry) => {
+  if (!entry.prefix) return false
+  const own =
+    [update.name, update.title].some((value) => value?.includes(entry.prefix)) ||
+    update.rawInput?.ServerName === entry.server
+  if (own && update.toolCallId) entry.ownCalls.add(update.toolCallId)
+  return own || entry.ownCalls.has(update.toolCallId)
+}
 
 class Turn {
   events = []
@@ -187,6 +196,7 @@ export class Sessions {
         server: serverName(request.sessionID),
         prefix: toolPrefix(request.sessionID),
         calls: new Map(),
+        ownCalls: new Set(),
         state: await this.#load(request.sessionID),
       }
       this.#entries.set(request.sessionID, entry)
@@ -363,7 +373,7 @@ export class Sessions {
     this.agy.listeners.set(entry.state.agyID, {
       update: (update) => entry.turn?.push({ kind: "update", update }),
       // OpenCode asks its own permissions when it runs its tools.
-      permission: (params) => (isOwnTool(params.toolCall ?? {}, entry.prefix) ? "allow_once" : "reject_once"),
+      permission: (params) => (isOwnTool(params.toolCall ?? {}, entry) ? "allow_once" : "reject_once"),
       exit: (error) => {
         clearTimeout(entry.waiting)
         entry.live = false
@@ -446,7 +456,7 @@ export class Sessions {
         stream.text(update.content.text)
       else if (update.sessionUpdate === "agent_thought_chunk" && update.content?.type === "text")
         stream.reasoning(update.content.text)
-      else if (update.sessionUpdate.startsWith("tool_call") && !isOwnTool(update, entry.prefix)) stream.native(update)
+      else if (update.sessionUpdate.startsWith("tool_call") && !isOwnTool(update, entry)) stream.native(update)
     }
   }
 

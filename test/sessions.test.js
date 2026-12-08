@@ -133,6 +133,29 @@ test("toolName stays within 64 characters including the per-session prefix", () 
   assert.match(long, /^[a-zA-Z0-9_-]+$/)
 })
 
+test("allows the session's own oc tools, eager or through call_mcp_tool, and rejects agy's built-ins", async (t) => {
+  const sessions = new Sessions(memoryStorage())
+  const agy = new FakeToolAgy()
+  sessions.agy = agy
+  t.after(() => sessions.close())
+
+  const server = serverName("ses_perm")
+  let answers
+  agy.handler = async (ctx) => {
+    const ask = (toolCall) => agy.listeners.get(ctx.sessionId).permission({ toolCall })
+    answers = [
+      ask({ toolCallId: "1", title: `${toolPrefix("ses_perm")}shell` }),
+      ask({ toolCallId: "2", title: "call_mcp_tool", rawInput: { ServerName: server, ToolName: "shell", Arguments: {} } }),
+      ask({ toolCallId: "3", title: "call_mcp_tool", rawInput: { ServerName: serverName("ses_other"), ToolName: "shell" } }),
+      ask({ toolCallId: "4", title: "run_command", rawInput: { CommandLine: "dir" } }),
+    ]
+    ctx.finish({ stopReason: "end_turn" })
+  }
+
+  await runStep(sessions, "ses_perm", [user("go")])
+  assert.deepEqual(answers, ["allow_once", "allow_once", "reject_once", "reject_once"])
+})
+
 test("pauses a waiting question turn before agy's MCP timeout and resumes the same agy session with the answer", async (t) => {
   const storage = memoryStorage()
   const sessions = new Sessions(storage)
