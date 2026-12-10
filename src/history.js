@@ -23,9 +23,17 @@ export function hash(messages) {
 const isToolMedia = (messages, index) =>
   messages[index]?.role === "user" &&
   messages[index - 1]?.role === "tool" &&
+  messages[index].content.length > 0 &&
   messages[index].content.every((part) => part.type === "file")
 
 const isReply = (messages, index) => messages[index].role !== "user" || isToolMedia(messages, index)
+
+export function hasUserMessage(messages, from = 0) {
+  for (let index = from; index < messages.length; index++) {
+    if (!isReply(messages, index)) return true
+  }
+  return false
+}
 
 // Where the unseen part of `messages` starts, or undefined when agy's conversation no longer matches OpenCode's
 // (first turn, compaction, an edited or reverted message).

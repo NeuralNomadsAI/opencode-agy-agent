@@ -62,7 +62,11 @@ class FakeToolAgy {
     }
     if (method === "session/set_config_option") return {}
     if (method === "session/prompt") {
-      this.prompts.push({ sessionId: params.sessionId, text: params.prompt.map((b) => b.text ?? "").join("\n") })
+      this.prompts.push({
+        sessionId: params.sessionId,
+        blocks: params.prompt,
+        text: params.prompt.map((b) => b.text ?? "").join("\n"),
+      })
       return new Promise((resolve) => {
         const ctx = {
           sessionId: params.sessionId,
@@ -303,4 +307,96 @@ test("delivers a pending question answer after a plugin/OpenCode restart via ses
   assert.equal(text, "Shipping now!")
   assert.deepEqual(agy2.resumes, ["agy-1"])
   assert.match(agy2.prompts[0].text, /Go ahead/)
+})
+
+test("delivers a mid-turn user message with images instead of swallowing it during tool continuation", async (t) => {
+  const storage = memoryStorage()
+  const sessions = new Sessions(storage)
+  sessions.toolWaitMs = 0
+  const agy = new FakeToolAgy()
+  sessions.agy = agy
+  t.after(() => sessions.close())
+
+  let bridgeReply
+  agy.handler = async (ctx, turnIndex) => {
+    if (turnIndex === 1) {
+      bridgeReply = ctx.callTool(1, "question", { q: "Check status" })
+      return
+    }
+    ctx.emitText("Saw both the tool result and your screenshot")
+    ctx.finish({ stopReason: "end_turn" })
+  }
+
+  const prompt1 = [user("Start work")]
+  const step1 = await runStep(sessions, "ses_mid", prompt1)
+  const call = step1.find((p) => p.type === "tool-call")
+  assert.equal(call?.toolName, "question")
+
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47])
+  const midTurnUser = {
+    role: "user",
+    content: [
+      { type: "text", text: "Fix the New Tab UI [Image #1]" },
+      { type: "file", mediaType: "image/png", filename: "clipboard.png", data: pngBytes },
+    ],
+  }
+  const prompt2 = [
+    ...prompt1,
+    { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "question", input: { q: "Check status" } }] },
+    toolResult(call.toolCallId, "question", "Tool output ok"),
+    midTurnUser,
+  ]
+
+  const step2 = await runStep(sessions, "ses_mid", prompt2)
+  const text = step2.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
+  assert.equal(text, "Saw both the tool result and your screenshot")
+
+  const reply = await bridgeReply
+  assert.equal(reply.status, 204)
+  assert.deepEqual(agy.cancels, ["agy-1"])
+  assert.deepEqual(agy.closed, [])
+  assert.equal(agy.prompts.length, 2)
+  assert.equal(agy.prompts[1].sessionId, "agy-1")
+  assert.match(agy.prompts[1].text, /Tool output ok/)
+  assert.match(agy.prompts[1].text, /Fix the New Tab UI/)
+  const imageBlock = agy.prompts[1].blocks.find((b) => b.type === "image")
+  assert.deepEqual(imageBlock, { type: "image", mimeType: "image/png", data: pngBytes.toString("base64") })
+})
+
+test("still continues the active MCP turn when only tool media follows a tool result", async (t) => {
+  const storage = memoryStorage()
+  const sessions = new Sessions(storage)
+  sessions.toolWaitMs = 0
+  const agy = new FakeToolAgy()
+  sessions.agy = agy
+  t.after(() => sessions.close())
+
+  let mcpResponse
+  agy.handler = async (ctx) => {
+    mcpResponse = await ctx.callTool(1, "question", { q: "Take screenshot" })
+    ctx.emitText("Got tool image")
+    ctx.finish({ stopReason: "end_turn" })
+  }
+
+  const prompt1 = [user("Inspect screen")]
+  const step1 = await runStep(sessions, "ses_media", prompt1)
+  const call = step1.find((p) => p.type === "tool-call")
+  assert.equal(call?.toolName, "question")
+
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47])
+  const prompt2 = [
+    ...prompt1,
+    { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "question", input: { q: "Take screenshot" } }] },
+    toolResult(call.toolCallId, "question", "Captured"),
+    { role: "user", content: [{ type: "file", mediaType: "image/png", data: pngBytes }] },
+  ]
+
+  const step2 = await runStep(sessions, "ses_media", prompt2)
+  const text = step2.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
+  assert.equal(text, "Got tool image")
+  assert.deepEqual(agy.cancels, [])
+  assert.equal(agy.prompts.length, 1)
+  const parsed = JSON.parse(mcpResponse.body)
+  assert.equal(parsed.result.content[1].type, "image")
+  assert.equal(parsed.result.content[1].data, pngBytes.toString("base64"))
 })

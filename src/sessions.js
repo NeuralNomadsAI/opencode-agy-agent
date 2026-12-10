@@ -136,9 +136,7 @@ export class Sessions {
       await entry.closing
       await entry.pausing
       if (entry.turn && !this.#continue(entry, messages)) {
-        const stale = entry.turn.done && entry.calls.size > 0
-        await this.#cancel(entry)
-        if (stale) await this.#forget(entry)
+        if (!(await this.#cancel(entry))) await this.#forget(entry)
       }
       if (entry.turn) return await this.#step(entry, request, messages)
       this.#recycle()
@@ -179,7 +177,7 @@ export class Sessions {
   // OpenCode stopped running the session, so a turn waiting for tool results will not get them.
   async idle(sessionID) {
     const entry = this.#entries.get(sessionID)
-    if (entry?.turn) await this.#cancel(entry)
+    if (entry?.turn && !(await this.#cancel(entry))) await this.#forget(entry)
     this.#armIdle()
   }
 
@@ -219,9 +217,12 @@ export class Sessions {
     return saved && typeof saved.agyID === "string" ? saved : undefined
   }
 
-  // Hands OpenCode's tool results to the waiting MCP calls. False when they are missing or agy's turn already ended.
+  // Hands OpenCode's tool results to the waiting MCP calls. False when a user message arrived mid-turn,
+  // earlier history changed, results are missing, or agy's turn already ended.
   #continue(entry, messages) {
     if (entry.calls.size === 0 || entry.turn?.done) return false
+    if (History.unseen(messages, entry.state) === undefined) return false
+    if (History.hasUserMessage(messages, entry.mark ?? 0)) return false
     const results = History.toolResults(messages, entry.mark ?? 0)
     if ([...entry.calls.keys()].some((id) => !results.has(id))) return false
     for (const [id, resolve] of entry.calls) resolve(results.get(id))
@@ -241,21 +242,11 @@ export class Sessions {
 
   // Cancels agy's waiting turn before its 180s MCP timeout, keeping the agy session so tool results can resume it later.
   #pause(entry) {
-    const turn = entry.turn
-    if (!turn) return
+    if (!entry.turn) return
     const work = (async () => {
-      clearTimeout(entry.waiting)
-      entry.turn = undefined
-      const calls = [...entry.calls.values()]
-      entry.calls.clear()
-      const alreadyDone = turn.done
-      if (!alreadyDone && entry.live && entry.state?.agyID) {
-        this.agy.notify("session/cancel", { sessionId: entry.state.agyID })
-        await this.#settle(turn.finished)
-      }
-      for (const resolve of calls) resolve(NO_REPLY)
+      const clean = await this.#cancel(entry)
       // If agy had already finished or timed out on its own, drop the polluted conversation so OpenCode's history wins.
-      if (alreadyDone || turn.stopReason !== "cancelled") await this.#forget(entry)
+      if (!clean) await this.#forget(entry)
       else this.#armPark(entry)
       this.#armIdle()
     })().finally(() => {
@@ -265,15 +256,21 @@ export class Sessions {
     return work
   }
 
+  // Cancels agy's active turn before releasing parked MCP calls with 204 so agy never sees a synthetic tool error.
+  // Returns true when no turn was active or agy stopped cleanly with `cancelled`.
   async #cancel(entry) {
     clearTimeout(entry.waiting)
     const turn = entry.turn
     entry.turn = undefined
-    for (const resolve of entry.calls.values()) resolve(CANCELLED)
+    const calls = [...entry.calls.values()]
     entry.calls.clear()
-    if (!turn || turn.done || !entry.live) return
-    this.agy.notify("session/cancel", { sessionId: entry.state.agyID })
-    await this.#settle(turn.finished)
+    const alreadyDone = Boolean(turn?.done)
+    if (turn && !alreadyDone && entry.live && entry.state?.agyID) {
+      this.agy.notify("session/cancel", { sessionId: entry.state.agyID })
+      await this.#settle(turn.finished)
+    }
+    for (const resolve of calls) resolve(NO_REPLY)
+    return !turn || (!alreadyDone && turn.stopReason === "cancelled")
   }
 
   #settle(promise) {
@@ -437,7 +434,10 @@ export class Sessions {
         stream.finish({ unified: "tool-calls", raw: "tool_use" }, usage(entry.used))
         return
       }
-      if (event.kind === "abort") return this.#cancel(entry)
+      if (event.kind === "abort") {
+        if (!(await this.#cancel(entry))) await this.#forget(entry)
+        return
+      }
       if (event.kind === "fail") {
         entry.turn = undefined
         if (!REFUSAL.test(`⚠ ${event.error?.message}`) || stream.started) throw event.error
