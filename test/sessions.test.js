@@ -117,6 +117,116 @@ async function runStep(sessions, sessionID, prompt) {
   return parts
 }
 
+for (const reason of ["quota", "sign-in"]) {
+  test(`${reason} moves new work to a fresh process without interrupting an outstanding question`, async (t) => {
+    const first = new FakeToolAgy()
+    const second = new FakeToolAgy()
+    const processes = [first, second]
+    const sessions = new Sessions(memoryStorage(), () => processes.shift())
+    t.after(() => sessions.close())
+    let stops = 0
+    first.stop = () => stops++
+    first.handler = async (ctx, index) => {
+      if (index === 1) {
+        const reply = await ctx.callTool(1, "question", {})
+        ctx.emitText(JSON.parse(reply.body).result.content[0].text)
+      } else ctx.emitText("⚠ Individual quota reached.")
+      ctx.finish({ stopReason: "end_turn" })
+    }
+    second.handler = (ctx) => {
+      ctx.emitText("new account")
+      ctx.finish({ stopReason: "end_turn" })
+    }
+    const start = await runStep(sessions, "a", [user("ask")])
+    const call = start.find((part) => part.type === "tool-call")
+    if (reason === "sign-in") Object.defineProperty(first, "outdated", { value: true })
+    const next = await runStep(sessions, "b", [user("work")])
+    assert.ok(next.some((part) => part.delta === "new account"))
+    assert.equal(stops, 0)
+    const done = await runStep(sessions, "a", [user("ask"), toolResult(call.toolCallId, "question", "yes")])
+    assert.ok(done.some((part) => part.delta === "yes"))
+    assert.equal(stops, 1)
+  })
+}
+
+test("quota recovery resumes the accepted conversation instead of rebuilding a truncated prompt", async (t) => {
+  const agy = new FakeToolAgy()
+  const sessions = new Sessions(memoryStorage(), () => agy)
+  t.after(() => sessions.close())
+  agy.handler = (ctx, index) => {
+    ctx.emitText(index === 2 ? "⚠ Individual quota reached." : "ok")
+    ctx.finish({ stopReason: "end_turn" })
+  }
+  const prompt = [user("keep these instructions")]
+  await runStep(sessions, "a", prompt)
+  await runStep(sessions, "a", [...prompt, { role: "assistant", content: [{ type: "text", text: "x".repeat(200000) }] }, user("continue")])
+  assert.deepEqual(agy.resumes, ["agy-1"])
+  assert.equal(agy.prompts.at(-1).text, "continue")
+})
+
+test("a second quota refusal leaves the original request available for retry", async (t) => {
+  const agy = new FakeToolAgy()
+  const sessions = new Sessions(memoryStorage(), () => agy)
+  t.after(() => sessions.close())
+  agy.handler = (ctx, index) => {
+    ctx.emitText(index <= 2 ? "⚠ Individual quota reached." : "ok")
+    ctx.finish({ stopReason: "end_turn" })
+  }
+  await runStep(sessions, "a", [user("original")])
+  await runStep(sessions, "a", [user("original")])
+  assert.deepEqual(agy.prompts.map((p) => p.text), ["original", "original", "original"])
+})
+
+test("a cancelled prompt is not sent again alongside a later instruction", async (t) => {
+  const agy = new FakeToolAgy()
+  const sessions = new Sessions(memoryStorage(), () => agy)
+  t.after(() => sessions.close())
+  const abort = new AbortController()
+  agy.handler = (ctx, index) => {
+    if (index === 2) abort.abort()
+    else ctx.finish({ stopReason: "end_turn" })
+  }
+  await runStep(sessions, "a", [user("first")])
+  const prompt = [user("first"), user("cancel this")]
+  await sessions.run({ sessionID: "a", prompt, signal: abort.signal, tools: [], model: "gemini-4-neon", emit() {} })
+  await runStep(sessions, "a", [...prompt, user("do this instead")])
+  assert.equal(agy.prompts.at(-1).text, "do this instead")
+})
+
+test("a failed submission does not consume the next user message or retry a project quota error", async (t) => {
+  const agy = new FakeToolAgy()
+  const sessions = new Sessions(memoryStorage(), () => agy)
+  t.after(() => sessions.close())
+  agy.handler = (ctx) => ctx.finish({ stopReason: "end_turn" })
+  await runStep(sessions, "a", [user("first")])
+  const original = agy.request.bind(agy)
+  agy.request = async (method, params) => {
+    if (method === "session/prompt") throw new Error("429: Project quota reached")
+    return original(method, params)
+  }
+  const messages = [user("first"), user("second")]
+  await assert.rejects(runStep(sessions, "a", messages), /Project quota reached/)
+  assert.deepEqual(agy.closed, [])
+  agy.request = original
+  await runStep(sessions, "a", messages)
+  assert.equal(agy.prompts.at(-1).text, "second")
+})
+
+test("changed instructions and directory replace the ACP conversation with history", async (t) => {
+  const agy = new FakeToolAgy()
+  const sessions = new Sessions(memoryStorage(), () => agy)
+  t.after(() => sessions.close())
+  agy.handler = (ctx) => ctx.finish({ stopReason: "end_turn" })
+  const prompt = [user("first")]
+  await runStep(sessions, "a", prompt)
+  prompt.unshift({ role: "system", content: "New instructions" })
+  prompt.push(user("second"))
+  await runStep(sessions, "a", prompt)
+  await sessions.run({ sessionID: "a", prompt, directory: "/new", model: "gemini-4-neon", tools: [], emit() {} })
+  assert.deepEqual(agy.closed, ["agy-1", "agy-2"])
+  assert.match(agy.prompts.at(-1).text, /first.*second/s)
+})
+
 test("serverName and toolPrefix are deterministic and unique per session", () => {
   const a = serverName("ses_alpha")
   const b = serverName("ses_beta")
@@ -269,6 +379,59 @@ test("never replays a stale agy timeout message when agy ended while a tool was 
   assert.deepEqual(agy.closed, ["agy-1"])
   assert.equal(agy.prompts[1].sessionId, "agy-2")
   assert.match(agy.prompts[1].text, /"value":"Yes"/)
+})
+
+test("a legacy turn finishes its own pending question across a hot upgrade", async (t) => {
+  const storage = memoryStorage()
+  const first = new Sessions(storage, () => new FakeToolAgy())
+  const second = new Sessions(storage, () => new FakeToolAgy())
+  first.hasTurn = undefined
+  second.previous = first
+  t.after(() => {
+    first.close()
+    second.close()
+  })
+  first.agy.handler = async (ctx) => {
+    const reply = await ctx.callTool(1, "question", {})
+    ctx.emitText(JSON.parse(reply.body).result.content[0].text)
+    ctx.finish({ stopReason: "end_turn" })
+  }
+  const parts = await runStep(first, "q", [user("ask")])
+  const call = parts.find((p) => p.type === "tool-call")
+  const messages = [user("ask"), toolResult(call.toolCallId, "question", "yes")]
+  const result = await runStep(second, "q", messages)
+  assert.ok(result.some((p) => p.delta === "yes"))
+  assert.deepEqual(first.agy.cancels, [])
+  second.agy.handler = (ctx) => ctx.finish({ stopReason: "end_turn" })
+  await runStep(second, "q", [...messages, user("next")])
+  assert.equal(second.agy.prompts[0].text, "next")
+})
+
+test("a hot upgrade releases the old MCP call before resuming the pending answer", async (t) => {
+  const storage = memoryStorage()
+  const first = new Sessions(storage, () => new FakeToolAgy())
+  const second = new Sessions(storage, () => new FakeToolAgy())
+  second.previous = first
+  t.after(() => {
+    first.close()
+    second.close()
+  })
+  let reply
+  first.agy.handler = (ctx) => { reply = ctx.callTool(1, "question", {}) }
+  const parts = await runStep(first, "q", [user("ask")])
+  const call = parts.find((p) => p.type === "tool-call")
+  // v0.1.16 did not persist a context fingerprint.
+  delete storage.map.get("session/q").context
+  const idle = t.mock.method(first, "idle")
+  second.agy.handler = (ctx) => ctx.finish({ stopReason: "end_turn" })
+  await runStep(second, "q", [user("ask"), toolResult(call.toolCallId, "question", "yes")])
+  assert.deepEqual(second.agy.resumes, ["agy-1"])
+  assert.ok(storage.map.get("session/q").context)
+  assert.deepEqual(first.agy.cancels, ["agy-1"])
+  assert.equal((await reply).status, 204)
+  assert.match(second.agy.prompts[0].text, /yes/)
+  await runStep(second, "unrelated", [user("new work")])
+  assert.equal(idle.mock.callCount(), 1)
 })
 
 test("delivers a pending question answer after a plugin/OpenCode restart via session/resume", async (t) => {

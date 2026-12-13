@@ -16,6 +16,29 @@ function context() {
   }
 }
 
+test("upgrading routes new requests to new code while the old process drains", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  let closed = false
+  const old = { owners: 0, agy: { running: true }, close: () => (closed = true) }
+  old.unloading = setTimeout(old.close, 30_000)
+  globalThis[RUNTIME] = old
+  const unload = await plugin.setup(context())
+  const current = globalThis[RUNTIME]
+  await current.listening
+  t.after(async () => {
+    await unload()
+    t.mock.timers.tick(30_000)
+    delete globalThis[RUNTIME]
+  })
+  assert.notEqual(current, old)
+  t.mock.timers.tick(30_000)
+  assert.equal(closed, false)
+  old.agy.running = false
+  t.mock.timers.tick(30_000)
+  assert.equal(closed, true)
+  assert.equal(globalThis[RUNTIME], current)
+})
+
 test("a plugin reload in every location keeps agy, and only a lasting unload stops it", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] })
   const [a, b] = [await plugin.setup(context()), await plugin.setup(context())]

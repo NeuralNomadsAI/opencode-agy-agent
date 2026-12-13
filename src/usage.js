@@ -1,7 +1,7 @@
 // Subscription quota reader for Antigravity (`agy -p "/usage" --output-format json`),
 // exposed over the generic OpenCode `provider-usage.<providerID>` RPC contract.
 import { spawn } from "node:child_process"
-import { executable } from "./acp.js"
+import { executable, signedInSince } from "./acp.js"
 import { PROVIDER_ID } from "./model.js"
 
 const PROVIDER_NAME = "Antigravity Agent"
@@ -68,6 +68,7 @@ export class Usage {
   #now
   #cached
   #pending
+  #started
 
   constructor({ fetch = fetchAgyUsage, now = Date.now } = {}) {
     this.#fetch = fetch
@@ -103,9 +104,11 @@ export class Usage {
   }
 
   async #snapshot(signal) {
+    if (this.#started && signedInSince(this.#started)) this.clear()
     if (this.#cached && this.#cached.expiresAt > this.#now()) return this.#cached.snapshot
     if (!this.#pending) {
-      this.#pending = new Promise((resolve) => resolve(this.#fetch()))
+      this.#started = Date.now()
+      const pending = new Promise((resolve) => resolve(this.#fetch()))
         .then(
           (result) => ({
             configured: Boolean(result?.configured),
@@ -116,6 +119,7 @@ export class Usage {
           () => ({ configured: true, ok: false, groups: [], fetchedAt: this.#now() }),
         )
         .then((snapshot) => {
+          if (this.#pending !== pending || signedInSince(this.#started)) return this.#snapshot()
           this.#cached = {
             snapshot,
             expiresAt: this.#now() + (snapshot.ok ? CACHE_TTL_MS : FAILURE_CACHE_TTL_MS),
@@ -123,8 +127,9 @@ export class Usage {
           return snapshot
         })
         .finally(() => {
-          this.#pending = undefined
+          if (this.#pending === pending) this.#pending = undefined
         })
+      this.#pending = pending
     }
     return waitFor(this.#pending, signal)
   }

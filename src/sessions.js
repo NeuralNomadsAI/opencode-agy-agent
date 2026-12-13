@@ -16,7 +16,7 @@ export const MAX_AGE_MS = 15 * 60_000
 // prompts and long tools can wait indefinitely and resume the same agy conversation with their real results.
 export const TOOL_WAIT_MS = 150_000
 // agy reports these as the turn's only text. A restart picks up an account switched since it started.
-const REFUSAL = /^\s*⚠.*(quota reached|not logged into Antigravity)/is
+const REFUSAL = /^\s*⚠\uFE0F?\s*(?:Individual quota reached\b|(?:You are )?not logged into Antigravity\b)/i
 const RETRY = Symbol("retry")
 const NO_REPLY = Symbol("no-reply")
 const RESTARTED = "agy restarted to pick up the Antigravity account signed in with agy; send the message again"
@@ -90,17 +90,20 @@ class Turn {
 }
 
 export class Sessions {
-  agy = new Agy()
+  #createAgy
   toolWaitMs = TOOL_WAIT_MS
   parkMs = IDLE_MS
   #entries = new Map()
+  #busy = new Set()
   #idle
   #token = randomUUID()
   #server
   #port
 
-  constructor(storage) {
+  constructor(storage, createAgy = () => new Agy()) {
     this.storage = storage
+    this.#createAgy = createAgy
+    this.agy = createAgy()
     this.#server = http.createServer((request, response) => this.#http(request, response))
     this.#server.requestTimeout = 0
     this.listening = new Promise((resolve) =>
@@ -119,37 +122,46 @@ export class Sessions {
       for (const resolve of entry.calls.values()) resolve(NO_REPLY)
       entry.calls.clear()
     }
-    this.agy.stop()
+    for (const agy of new Set([this.agy, ...[...this.#busy].map((entry) => entry.agy)])) agy.stop()
     this.#server.close()
     this.#server.closeAllConnections?.()
   }
 
   // One model step for an OpenCode session. `request.emit` receives AI SDK stream parts and ends with a finish part.
   async run(request) {
-    clearTimeout(this.#idle)
     const entry = request.sessionID ? await this.#entry(request) : this.#sideEntry(request)
+    if (entry.legacy) return entry.legacy.run(request)
+    clearTimeout(this.#idle)
     entry.tools = request.tools
     const messages = History.conversation(request.prompt)
+    const context = History.hash([entry.directory, History.system(request.prompt)])
     try {
       clearTimeout(entry.waiting)
       clearTimeout(entry.parking)
       await entry.closing
       await entry.pausing
+      // Older checkpoints have no context fingerprint. Resume once and stamp it on the next save.
+      if (entry.state?.context !== undefined && entry.state.context !== context) await this.#forget(entry)
+      entry.context = context
       if (entry.turn && !this.#continue(entry, messages)) {
         if (!(await this.#cancel(entry))) await this.#forget(entry)
       }
       if (entry.turn) return await this.#step(entry, request, messages)
-      this.#recycle()
-      const before = entry.state
+      this.#release(entry)
+      await this.#acquire(entry)
       await this.#begin(entry, request, messages)
       if ((await this.#step(entry, request, messages, true)) !== RETRY) return
-      this.agy.stop(RESTARTED)
-      entry.state = before
+      // Reopen the last accepted checkpoint on the new process, even for long histories.
+      if (entry.side) await this.#forget(entry)
+      else await this.#park(entry)
+      this.#release(entry)
+      await this.#acquire(entry, entry.agy === this.agy)
       await this.#begin(entry, request, messages)
       await this.#step(entry, request, messages)
     } finally {
       if (entry.side) await this.#forget(entry)
       else if (!entry.turn) this.#armPark(entry)
+      if (!entry.turn) this.#release(entry)
       this.#armIdle()
     }
   }
@@ -157,27 +169,58 @@ export class Sessions {
   // The model options agy offers the signed-in account, read from a session that never prompts a model.
   async models() {
     clearTimeout(this.#idle)
+    const probe = {}
     try {
-      this.#recycle()
-      await this.agy.start()
-      const session = await this.agy.request("session/new", { cwd: os.homedir(), mcpServers: [] })
-      await this.agy.request("session/close", { sessionId: session.sessionId }).catch(() => {})
+      await this.#acquire(probe)
+      const session = await probe.agy.request("session/new", { cwd: os.homedir(), mcpServers: [] })
+      await probe.agy.request("session/close", { sessionId: session.sessionId }).catch(() => {})
+      if (probe.agy !== this.agy || probe.agy.outdated) return this.models()
       return session.configOptions
     } finally {
+      this.#release(probe)
       this.#armIdle()
     }
   }
 
-  // An old agy, or one started before the last sign-in, restarts once no turn depends on it.
-  #recycle() {
-    if (this.agy.age <= MAX_AGE_MS && !this.agy.outdated) return
-    if (![...this.#entries.values()].some((entry) => entry.turn)) this.agy.stop()
+  // Pin a process from session setup through the last tool result, including one-off requests.
+  async #acquire(entry, retry = false) {
+    if (retry || this.agy.outdated || this.agy.age > MAX_AGE_MS) {
+      if (this.#inUse(this.agy)) this.agy = this.#createAgy()
+      else this.agy.stop(retry ? RESTARTED : undefined)
+    }
+    if (entry.live && entry.agy !== this.agy) await this.#park(entry)
+    clearTimeout(this.#idle)
+    entry.agy = this.agy
+    this.#busy.add(entry)
+    await entry.agy.start()
+  }
+
+  #inUse(agy) {
+    return [...this.#busy].some((entry) => entry.agy === agy)
+  }
+
+  get busy() {
+    return this.#busy.size > 0
+  }
+
+  hasTurn(sessionID) {
+    const entry = this.#entries.get(sessionID)
+    return Boolean(entry?.turn || entry?.pausing)
+  }
+
+  #release(entry) {
+    if (!this.#busy.delete(entry)) return
+    if (entry.agy !== this.agy && !this.#inUse(entry.agy)) entry.agy.stop()
   }
 
   // OpenCode stopped running the session, so a turn waiting for tool results will not get them.
   async idle(sessionID) {
     const entry = this.#entries.get(sessionID)
-    if (entry?.turn && !(await this.#cancel(entry))) await this.#forget(entry)
+    if (entry?.pausing) await entry.pausing
+    if (entry?.turn) {
+      if (!(await this.#cancel(entry))) await this.#forget(entry)
+      this.#release(entry)
+    }
     this.#armIdle()
   }
 
@@ -187,6 +230,7 @@ export class Sessions {
     if (entry) {
       await entry.pausing
       await this.#forget(entry)
+      this.#release(entry)
     }
     await this.storage?.remove(key(sessionID))
   }
@@ -194,13 +238,26 @@ export class Sessions {
   async #entry(request) {
     let entry = this.#entries.get(request.sessionID)
     if (!entry) {
+      // A tool result can cross a hot upgrade. Release its old MCP call before resuming the checkpoint.
+      let state = await this.#load(request.sessionID)
+      if (state?.pending && this.previous) {
+        for (let old = this.previous; old; old = old.previous) {
+          // In 0.1.16 only run() waits for an in-flight pause without deleting its checkpoint.
+          if (!old.hasTurn && old.agy.listeners.has(state.agyID)) return { legacy: old }
+          if (old.hasTurn?.(request.sessionID)) {
+            await old.idle(request.sessionID)
+            state = await this.#load(request.sessionID)
+            break
+          }
+        }
+      }
       entry = {
         id: request.sessionID,
         server: serverName(request.sessionID),
         prefix: toolPrefix(request.sessionID),
         calls: new Map(),
         ownCalls: new Set(),
-        state: await this.#load(request.sessionID),
+        state,
       }
       this.#entries.set(request.sessionID, entry)
     }
@@ -248,6 +305,7 @@ export class Sessions {
       // If agy had already finished or timed out on its own, drop the polluted conversation so OpenCode's history wins.
       if (!clean) await this.#forget(entry)
       else this.#armPark(entry)
+      this.#release(entry)
       this.#armIdle()
     })().finally(() => {
       if (entry.pausing === work) entry.pausing = undefined
@@ -266,7 +324,7 @@ export class Sessions {
     entry.calls.clear()
     const alreadyDone = Boolean(turn?.done)
     if (turn && !alreadyDone && entry.live && entry.state?.agyID) {
-      this.agy.notify("session/cancel", { sessionId: entry.state.agyID })
+      entry.agy.notify("session/cancel", { sessionId: entry.state.agyID })
       await this.#settle(turn.finished)
     }
     for (const resolve of calls) resolve(NO_REPLY)
@@ -286,7 +344,7 @@ export class Sessions {
 
   async #save(entry, messages, pending = false) {
     if (entry.side || !entry.state?.agyID) return
-    entry.state = { agyID: entry.state.agyID, seen: messages.length, hash: History.hash(messages), pending }
+    entry.state = { agyID: entry.state.agyID, context: entry.context, seen: messages.length, hash: History.hash(messages), pending }
     await this.storage?.set(key(entry.id), entry.state)
   }
 
@@ -294,8 +352,8 @@ export class Sessions {
     await this.#cancel(entry)
     const agyID = entry.state?.agyID
     if (agyID && entry.live) {
-      this.agy.listeners.delete(agyID)
-      await this.agy.request("session/close", { sessionId: agyID }).catch(() => {})
+      entry.agy.listeners.delete(agyID)
+      await entry.agy.request("session/close", { sessionId: agyID }).catch(() => {})
     }
     entry.live = false
     entry.state = undefined
@@ -310,10 +368,9 @@ export class Sessions {
     if (await this.#open(entry, request)) start = 0
     let blocks = entry.side ? History.transcript(messages) : History.content(messages.slice(start ?? 0))
     if (blocks.length === 0) blocks = [{ type: "text", text: "Continue." }]
-    await this.#save(entry, messages, false)
     const turn = new Turn()
     entry.turn = turn
-    turn.finished = this.agy
+    turn.finished = entry.agy
       .request("session/prompt", { sessionId: entry.state.agyID, prompt: blocks })
       .then(
         (result) => {
@@ -331,7 +388,7 @@ export class Sessions {
   // Starts agy, then resumes or creates this session's agy conversation and applies the model settings.
   // True when agy starts a new conversation, which needs the whole history.
   async #open(entry, request) {
-    await Promise.all([this.agy.start(), this.listening])
+    await this.listening
     let created = false
     if (!entry.live) {
       const params = {
@@ -341,15 +398,15 @@ export class Sessions {
       }
       const resumed =
         entry.state &&
-        (await this.agy.request("session/resume", { ...params, sessionId: entry.state.agyID }).then(
+        (await entry.agy.request("session/resume", { ...params, sessionId: entry.state.agyID }).then(
           () => true,
           () => false,
         ))
       if (!resumed) {
-        const session = await this.agy.request("session/new", params)
+        const session = await entry.agy.request("session/new", params)
         entry.state = { agyID: session.sessionId, seen: 0, hash: "" }
         created = true
-        Promise.resolve(this.onModels?.(session.configOptions)).catch(() => {})
+        if (entry.agy === this.agy) Promise.resolve(this.onModels?.(session.configOptions)).catch(() => {})
       }
       entry.live = true
       entry.config = {}
@@ -363,7 +420,7 @@ export class Sessions {
 
   async #configure(entry, configId, value) {
     if (entry.config[configId] === value) return
-    await this.agy.request("session/set_config_option", { sessionId: entry.state.agyID, configId, value })
+    await entry.agy.request("session/set_config_option", { sessionId: entry.state.agyID, configId, value })
     entry.config[configId] = value
   }
 
@@ -373,7 +430,7 @@ export class Sessions {
   }
 
   #listen(entry) {
-    this.agy.listeners.set(entry.state.agyID, {
+    entry.agy.listeners.set(entry.state.agyID, {
       update: (update) => {
         // Register own call IDs now: agy can ask permission for a call before this turn consumes its update.
         if (update.sessionUpdate?.startsWith("tool_call")) isOwnTool(update, entry)
@@ -409,9 +466,9 @@ export class Sessions {
     let called = false
     let refusal
     const account = () => {
-      const name = this.agy.account
+      const name = entry.agy.account
       return name
-        ? `\n\n(Antigravity account: ${name}. Switch accounts by connecting Antigravity Agent again, then send again.)`
+        ? `\n\n(Antigravity account: ${name}. To switch accounts, sign in with another account in Antigravity CLI.)`
         : ""
     }
     while (true) {
@@ -436,11 +493,13 @@ export class Sessions {
       }
       if (event.kind === "abort") {
         if (!(await this.#cancel(entry))) await this.#forget(entry)
+        else await this.#save(entry, messages)
         return
       }
       if (event.kind === "fail") {
         entry.turn = undefined
-        if (!REFUSAL.test(`⚠ ${event.error?.message}`) || stream.started) throw event.error
+        const message = event.error?.message ?? ""
+        if (stream.started || !(REFUSAL.test(message) || REFUSAL.test(`⚠ ${message}`))) throw event.error
         if (retry) return RETRY
         throw new Error(event.error.message + account())
       }
@@ -449,8 +508,7 @@ export class Sessions {
         if (refusal !== undefined) {
           if (retry) return RETRY
           stream.text(refusal + account())
-        }
-        await this.#save(entry, messages, false)
+        } else await this.#save(entry, messages)
         const reason = event.result?.stopReason
         stream.finish(
           { unified: reason === "max_tokens" ? "length" : reason === "refusal" ? "content-filter" : "stop", raw: reason },
@@ -538,14 +596,14 @@ export class Sessions {
     entry.live = false
     entry.config = {}
     if (!agyID) return
-    this.agy.listeners.delete(agyID)
-    entry.closing = this.agy.request("session/close", { sessionId: agyID }).catch(() => {})
+    entry.agy.listeners.delete(agyID)
+    entry.closing = entry.agy.request("session/close", { sessionId: agyID }).catch(() => {})
     await entry.closing
   }
 
   #armIdle() {
     clearTimeout(this.#idle)
-    if ([...this.#entries.values()].some((entry) => entry.turn)) return
+    if (this.#inUse(this.agy)) return
     this.#idle = setTimeout(() => this.agy.stop(), IDLE_MS)
     this.#idle.unref?.()
   }

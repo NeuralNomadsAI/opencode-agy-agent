@@ -115,6 +115,22 @@ test("Usage caches snapshots across models, deduplicates in-flight reads and res
   assert.equal(calls, 2)
 })
 
+test("a late usage read cannot restore the previous account after a switch", async () => {
+  let release
+  let calls = 0
+  const usage = new Usage({ fetch: () => ++calls === 1
+    ? new Promise((resolve) => (release = resolve))
+    : { configured: true, ok: true, groups: SAMPLE_GROUPS } })
+  const previous = usage.read()
+  usage.clear()
+  const current = await usage.read()
+  release({ configured: false, ok: false })
+  assert.equal(current.ok, true)
+  assert.deepEqual(await previous, current)
+  assert.deepEqual(await usage.read(), current)
+  assert.equal(calls, 2)
+})
+
 test("USAGE_RPC definition follows the generic contract without JSON Schema pattern keywords", () => {
   assert.equal(USAGE_RPC.id, "provider-usage.agy-agent")
   assert.ok(USAGE_RPC.methods.read)

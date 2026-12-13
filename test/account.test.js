@@ -23,7 +23,11 @@ class FakeAgy {
     this.refusals = refusals
   }
   async start() {
-    if (!this.running) this.processes++
+    if (!this.running) {
+      this.processes++
+      this.outdated = false
+      this.age = 0
+    }
     this.running = true
   }
   notify() {}
@@ -117,6 +121,17 @@ test("signedInSince recognizes a successful terminal sign-in, not just an attemp
   const written = fs.statSync(login).mtimeMs
   assert.equal(signedInSince(written - 1, dir), true)
   assert.equal(signedInSince(written, dir), false)
+})
+
+test("an ACP rejection with a warning emoji still retries an individual quota refusal", async () => {
+  const agy = new FakeAgy(0)
+  const request = agy.request.bind(agy)
+  agy.request = async (method, params) => {
+    if (method === "session/prompt" && agy.processes === 1) throw new Error("⚠️ Individual quota reached.")
+    return request(method, params)
+  }
+  assert.equal(await run(agy), "hello")
+  assert.equal(agy.processes, 2)
 })
 
 test("the Connect command launches the browser sign-in helper, including under bundled OpenCode", () => {

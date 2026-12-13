@@ -5,6 +5,7 @@ import { loginCommand } from "./acp.js"
 import { DIRECTORY_HEADER, KIND_HEADER, PROVIDER_ID, RUNTIME, SESSION_HEADER, isGeminiModel } from "./model.js"
 import { Sessions } from "./sessions.js"
 import { USAGE_RPC, Usage } from "./usage.js"
+import pkg from "../package.json" with { type: "json" }
 
 const PACKAGE = "aisdk:" + new URL("./model.js", import.meta.url).href
 const CATALOG_KEY = "models"
@@ -14,11 +15,34 @@ const CONTEXT = 1_048_576
 // A hot reload can briefly leave the shared runtime without a plugin instance.
 const UNLOAD_GRACE_MS = 30_000
 
+// Earlier versions close their process 30s after unload, even mid-generation.
+// Hold one owner until the old process has stopped itself after its last turn.
+function retire(previous, current) {
+  current.previous = previous
+  clearTimeout(previous.unloading)
+  previous.owners = (previous.owners ?? 0) + 1
+  const drain = () => {
+    if (previous.owners > 1 || previous.agy.running || previous.busy) {
+      setTimeout(drain, UNLOAD_GRACE_MS).unref?.()
+      return
+    }
+    previous.owners--
+    previous.close()
+    current.previous = undefined
+  }
+  drain()
+}
+
 export default Plugin.define({
   id: "opencode-agy-agent",
   async setup(ctx) {
-    // Shared with every location and every loaded version of this plugin, through `globalThis`.
-    const sessions = (globalThis[RUNTIME] ??= new Sessions(ctx.storage))
+    let sessions = globalThis[RUNTIME]
+    if (!sessions || (sessions.agy && sessions.version !== pkg.version)) {
+      const previous = sessions
+      sessions = globalThis[RUNTIME] = new Sessions(ctx.storage)
+      if (previous) retire(previous, sessions)
+    }
+    sessions.version = pkg.version
     const usage = (sessions.usage ??= new Usage())
     clearTimeout(sessions.unloading)
     sessions.owners = (sessions.owners ?? 0) + 1
@@ -105,7 +129,10 @@ export default Plugin.define({
       for await (const event of events) {
         // A sign-in or an account switch can change the plan, and with it the models.
         if (event.type.startsWith("credential.")) {
-          if (event.data?.integrationID === PROVIDER_ID) refresh()
+          if (event.data?.integrationID === PROVIDER_ID) {
+            usage.clear()
+            refresh()
+          }
           continue
         }
         const sessionID = event.data?.sessionID

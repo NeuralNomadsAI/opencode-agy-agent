@@ -62,7 +62,7 @@ export async function signIn(agy = new Agy(), dir = LOG_DIR, signal = AbortSigna
 // The account an agy process signed in with, from its own log `acp-server-<time>-<pid>.log`.
 export function signedInAccount(pid, dir = LOG_DIR) {
   try {
-    const file = fs.readdirSync(dir).find((name) => name.endsWith(`-${pid}.log`))
+    const file = fs.readdirSync(dir).filter((name) => name.startsWith("acp-server-") && name.endsWith(`-${pid}.log`)).sort().at(-1)
     const text = file ? fs.readFileSync(path.join(dir, file), "utf8") : ""
     return [...text.matchAll(/authenticated successfully as (\S+)/g)].at(-1)?.[1]
   } catch {
